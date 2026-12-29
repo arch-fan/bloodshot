@@ -34,6 +34,19 @@ static void clear(Bank *b) {
   free(b->meshes);
 }
 #include "dyn_patch.h"
+// The hierarchy of a mesh knows only its own triangles, so a mesh with the same
+// bytes keeps it wherever its span is now in the bank.
+static bool keep_tree(Bank *old,Mesh *m,size_t k,const Bank *next) {
+  if (!old->meshes || k>=old->ns/4 || !old->meshes[k].tree.nodes) return false;
+  Span a=old->meshes[k].span,s=m->span;
+  if (a.count!=s.count || a.length!=s.length ||
+      memcmp(old->vertices+8ull*a.start,next->vertices+8ull*s.start,32ull*bank_vertices(s.count)) ||
+      memcmp(old->indices+a.index,next->indices+s.index,4ull*s.length)) return false;
+  *m=old->meshes[k];
+  m->span=s;
+  old->meshes[k].tree=(Tree){0};
+  return true;
+}
 static const char *geometry(Bank *b,Input in,const Patch *pose) {
   if (!in.v || !in.i || !in.s || !in.nv || !in.ni || !in.ns || in.nv%8 || in.ns%4 ||
       in.nv>UINT32_MAX || in.ni>UINT32_MAX || in.ns>UINT32_MAX)
@@ -131,7 +144,7 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
     }
     Mesh *m=next.meshes+k/4;
     m->span=(Span){s[k],s[k+1],s[k+2],s[k+3]};
-    if (!pt_mesh(m,next.vertices+8*s[k],in.i)) goto oom;
+    if (!keep_tree(b,m,k/4,&next) && !pt_mesh(m,next.vertices+8*s[k],in.i)) goto oom;
   }
   clear(b);
   *b=next;
