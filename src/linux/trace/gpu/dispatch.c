@@ -118,6 +118,20 @@ static SharedCache *cache_get(WGPUDevice device) {
   return sc;
 }
 
+// Monotonic wall clock used solely to size the next GPU submission under the
+// OS watchdog. Never feeds sample indices, RNG, or pixel values.
+static double now_ms(void) {
+#ifdef _WIN32
+  LARGE_INTEGER freq,counter;
+  if (!QueryPerformanceFrequency(&freq) || freq.QuadPart<=0 || !QueryPerformanceCounter(&counter))
+    return NAN;
+  return ((double)counter.QuadPart/(double)freq.QuadPart)*1000.0;
+#else
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC,&ts)!=0) return NAN;
+  return (double)ts.tv_sec*1000.0+(double)ts.tv_nsec*1e-6;
+#endif
+}
 static unsigned capability(const Exposure *e) {
   const World *w=e->world;
   const float *c=w->c;
@@ -183,6 +197,7 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
     const char *header=key&Paged ? pages : tables;
     size_t tlen=strlen(thermal),mlen=strlen(media_hdr),hlen=strlen(header);
+    double at0=now_ms();
     char *source=malloc(512+tlen+mlen+hlen+sizeof kernels);
     if (!source) return NULL;
     int n=sprintf(source,"const hasGuides=%s;\n",key&GuidesOn ? "true" : "false");
@@ -202,6 +217,7 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
             (!seed || p->seed || (p->seed=bs_wgsl(g,source,"seed"))!=NULL) &&
             (!bake || p->bake || (p->bake=bs_wgsl(g,source,"bake"))!=NULL);
     free(source);
+    if (getenv("BLOODSHOT_GPU_INFO")) fprintf(stderr,"trace: shader %u in %.0f ms\n",key,now_ms()-at0);
     if (!ok) return NULL;
   }
   if (!sc->tables.size) {
@@ -216,20 +232,6 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     if (!ok) return NULL;
   }
   return p;
-}
-// Monotonic wall clock used solely to size the next GPU submission under the
-// OS watchdog. Never feeds sample indices, RNG, or pixel values.
-static double now_ms(void) {
-#ifdef _WIN32
-  LARGE_INTEGER freq,counter;
-  if (!QueryPerformanceFrequency(&freq) || freq.QuadPart<=0 || !QueryPerformanceCounter(&counter))
-    return NAN;
-  return ((double)counter.QuadPart/(double)freq.QuadPart)*1000.0;
-#else
-  struct timespec ts;
-  if (clock_gettime(CLOCK_MONOTONIC,&ts)!=0) return NAN;
-  return (double)ts.tv_sec*1000.0+(double)ts.tv_nsec*1e-6;
-#endif
 }
 // Submit and drain between sample batches so a high-spp tile never holds a
 // single command buffer past the OS GPU watchdog (Windows TDR / Linux DRM).
@@ -257,7 +259,9 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
   if (!psos) return "cannot initialize wgpu tracer";
   Batch packet={.width=e->width,.height=e->height,.mode=e->control,.panes=e->world->panes};
   bs_push(g);
+  double at_pack=now_ms();
   const char *err=pt_pack(g,b,e->world,layout,&packet);
+  double at_ready=now_ms();
   if (!bs_pop(g)) {
     b->bank_version=b->maps_version=0;
     return "cannot upload wgpu trace tables";
@@ -447,6 +451,7 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
   }
   if (!err && split && e->glossy) e->has_glossy=true;
   if (!err && getenv("BLOODSHOT_GPU_INFO")) {
+    fprintf(stderr,"trace: pack %.1f ms, batches %.1f ms\n",at_ready-at_pack,now_ms()-at_ready);
     size_t table=b->nodes.capacity+b->indices.capacity+b->vertices.capacity+b->atlas.capacity;
     size_t allocated=sc->tables.size+b->batch.size+b->objects.size+b->result.size+b->read.size+b->aux.size;
     const Volume *v=&b->volume;
