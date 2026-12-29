@@ -258,10 +258,11 @@ bool bs_pop(Compute *gpu) {
   bool uncap=take_uncaptured(gpu);
   return ok && !lost && !uncap;
 }
-WGPUComputePipeline bs_pipeline(Compute *gpu,const WGPUShaderModuleDescriptor *md,const char *entry) {
+static WGPUComputePipeline pipeline(Compute *gpu,const WGPUShaderModuleDescriptor *md,const char *entry,bool trusted) {
   if (!gpu || !gpu->device || is_lost(gpu)) return NULL;
   bs_push(gpu);
-  WGPUShaderModule m=wgpuDeviceCreateShaderModule(gpu->device,md);
+  WGPUShaderRuntimeChecks none={0};
+  WGPUShaderModule m=trusted ? wgpuDeviceCreateShaderModuleTrusted(gpu->device,md,none) : wgpuDeviceCreateShaderModule(gpu->device,md);
   if (!bs_pop(gpu) || !m) { if (m) wgpuShaderModuleRelease(m); return NULL; }
   WGPUComputePipelineDescriptor pd=WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
   pd.compute.module=m;
@@ -272,12 +273,17 @@ WGPUComputePipeline bs_pipeline(Compute *gpu,const WGPUShaderModuleDescriptor *m
   if (!bs_pop(gpu)) { if (pipe) wgpuComputePipelineRelease(pipe); return NULL; }
   return pipe;
 }
+// The stamps that a film brings keep the bounds checks of wgpu.
+WGPUComputePipeline bs_pipeline(Compute *gpu,const WGPUShaderModuleDescriptor *md,const char *entry) {
+  return pipeline(gpu,md,entry,false);
+}
+// The shaders of the engine itself know the size of their tables. BLOODSHOT_CHECKS=1 checks them too.
 WGPUComputePipeline bs_wgsl(Compute *gpu,const char *source,const char *entry) {
   WGPUShaderSourceWGSL wgsl=WGPU_SHADER_SOURCE_WGSL_INIT;
   wgsl.code=(WGPUStringView){source,strlen(source)};
   WGPUShaderModuleDescriptor md=WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
   md.nextInChain=&wgsl.chain;
-  return bs_pipeline(gpu,&md,entry);
+  return pipeline(gpu,&md,entry,!getenv("BLOODSHOT_CHECKS"));
 }
 void bs_release(Storage *b) {
   if (b->handle) wgpuBufferRelease(b->handle);

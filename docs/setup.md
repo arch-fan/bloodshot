@@ -121,6 +121,8 @@ blood run tools/linux_proof.blood
   Scenes where something other than the camera moves during the shutter keep the
   software BVH unless `BLOODSHOT_SHUTTER_STEPS=8` is set. `BLOODSHOT_RAY_QUERY=0`
   turns ray queries off.
+* `BLOODSHOT_CHECKS=1` compiles the shaders of the engine with the bounds checks
+  of wgpu, to look for a fault. The stamps of a film always have them.
 * `project preview` serves BGRA, PNG and JPEG over JSONL, and with
   `--engine metal` (macOS only) short silent pieces of video:
   `{"at":120,"frames":30,"out":"piece.mp4"}` writes fragmented 10-bit HEVC that
