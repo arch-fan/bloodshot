@@ -609,8 +609,12 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
             pixel.second=s.second;
         } else if(s.id!=paneImage && s.id!=pixel.id) {
             pixel.id=none-1u;
-            pixel.tintRough=vec4f(1,1,1,pixel.tintRough.w);
-        } else if(cam.quality.z>0. && cam.history.y==0. && s.id!=paneImage) {
+            if(hasGuides) {
+                let inv=1./f32(j+1u);
+                pixel.normalZ+=(s.normalZ-pixel.normalZ)*inv;
+                pixel.tintRough+=vec4f((s.tintRough.xyz-pixel.tintRough.xyz)*inv,0.);
+            } else {pixel.tintRough=vec4f(1,1,1,pixel.tintRough.w);}
+        } else if((hasGuides || cam.quality.z>0.) && cam.history.y==0. && s.id!=paneImage) {
             // Online mean over the footprint, persistent across batches.
             // As on the host, reflected pane rays hold the current mean.
             let inv=1./f32(j+1u);

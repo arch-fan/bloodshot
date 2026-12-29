@@ -243,6 +243,8 @@ void pt_reveal_commit(Scene *s);
 const char *pt_reveal_stage(const float *p,uint64_t n);
 void pt_set_region(uint32_t x,uint32_t y,uint32_t w,uint32_t h);
 const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float *out);
+// The guides of the last frame, with BLOODSHOT_GUIDES=1: six numbers for each pixel.
+bool pt_guides(float *out,size_t n);
 const char *pt_pick(Scene *s,const uint32_t *ext_of_draw,uint64_t neod,
                     unsigned w,unsigned h,unsigned px,unsigned py,float *out,uint64_t out_len);
 #pragma GCC visibility pop

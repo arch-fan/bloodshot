@@ -133,6 +133,7 @@ typedef struct {
   V4 *glossy;
   bool has_glossy;
   Guide *guide;
+  bool guides; // a film asked for them, so where two things meet they are a mean
   PtMedia *media;
   V *matte;
   bool has_matte;

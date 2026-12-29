@@ -576,7 +576,7 @@ static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bo
         mixed|=e->guide[pixel].id!=guide.id; guide=e->guide[pixel];
         if (!mixed && !(guide.second>0) && sec>0) guide.second=sec;
       }
-      if (mixed) { guide.id=Mixed; guide.tint=rgb(1); }
+      if (mixed) { guide.id=Mixed; if (!e->guides) guide.tint=rgb(1); }
       e->guide[pixel]=guide;
     }
   }

@@ -611,6 +611,7 @@ uint64_t bloodshot_pathtrace_linear(
     const float *p, uint64_t np, uint32_t w, uint32_t h, float *out, uint64_t len) {
   return bloodshot_pathtrace_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h,0,out,len);
 }
+int32_t bloodshot_trace_guides(float *out, uint64_t len) { return pt_guides(out, len); }
 uint64_t bloodshot_pathtrace_linear_reveal(
     const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
     const uint32_t *s, uint64_t ns, const uint32_t *maps, uint64_t nm,

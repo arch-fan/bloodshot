@@ -111,6 +111,11 @@ blood run tools/linux_proof.blood
   `Medium3D`/`Vol3D` and analytic `SphereCloud3D`) whenever a scene uses
   `SphereCloud3D`, active `Medium3D` or active `MatExt`. Explicit
   `BLOODSHOT_TRACE=wgpu` fails with an error instead of dropping them.
+* `BLOODSHOT_GUIDES=1` keeps the denoiser guides of each `Scene3D` frame in
+  memory, for a film that brings its own denoiser. The fourth channel of the
+  trace is then the distance, and `Host.trace_guides` copies the albedo and the
+  normal of the last frame, six numbers for each pixel. `BLOODSHOT_AOV_DIR`
+  writes the same channels as EXR files.
 * `project preview` serves BGRA, PNG and JPEG over JSONL, and with
   `--engine metal` (macOS only) short silent pieces of video:
   `{"at":120,"frames":30,"out":"piece.mp4"}` writes fragmented 10-bit HEVC that

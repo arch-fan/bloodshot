@@ -70,7 +70,7 @@ static const char kernels[]={
 
 enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
        PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768, Paged=65536,
-           FireOn=131072, MediaOn=262144, Cache=12 };
+           FireOn=131072, MediaOn=262144, GuidesOn=2097152, Cache=12 };
 typedef struct {
   uint64_t used;
   unsigned key;
@@ -157,6 +157,7 @@ static unsigned capability(const Exposure *e) {
   }
   if (e->control&Generic) key|=Paged-1;
   if (e->media) key|=MediaOn;
+  if (e->guides) key|=GuidesOn;
   return key;
 }
 // A bounded LRU of entry points. A generic spatial PSO may include grid
@@ -184,7 +185,7 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     size_t tlen=strlen(thermal),mlen=strlen(media_hdr),hlen=strlen(header);
     char *source=malloc(512+tlen+mlen+hlen+sizeof kernels);
     if (!source) return NULL;
-    int n=0;
+    int n=sprintf(source,"const hasGuides=%s;\n",key&GuidesOn ? "true" : "false");
     for (unsigned i=0;i<sizeof flags/sizeof flags[0];i++) {
       int written=snprintf(source+n,512-n,"const has%s=%s;\n",flags[i],key&(1u<<i) ? "true" : "false");
       if (written<0 || n+written>=512) { free(source); return NULL; }

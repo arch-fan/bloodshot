@@ -28,6 +28,29 @@ const char *pt_raw(Scene *s,Exposure *e) {
   }
   return err;
 }
+// BLOODSHOT_GUIDES=1: how far each pixel is comes in the fourth channel, and its color and which way it looks can be
+// asked for after the frame, six numbers for each pixel. A film cleans the frame and adds the air with them.
+static float *kept_guides;
+static size_t kept_count;
+static bool keep_guides(const Guide *g,size_t n) {
+  if (kept_count<n) {
+    float *p=realloc(kept_guides,6*sizeof(float)*n);
+    if (!p) return false;
+    kept_guides=p;
+  }
+  kept_count=n;
+  for (size_t j=0;j<n;j++)
+    for (int k=0;k<3;k++) {
+      kept_guides[6*j+k]=bound(g[j].tint[k],0,1);
+      kept_guides[6*j+3+k]=bound(g[j].normal[k],-1,1);
+    }
+  return true;
+}
+bool pt_guides(float *out,size_t n) {
+  if (!out || !n || n!=6*kept_count) return false;
+  memcpy(out,kept_guides,sizeof(float)*n);
+  return true;
+}
 const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float *out) {
   if (!w || !h || (uint64_t)w*h>33554432 || !out) return "invalid Scene3D dimensions";
   // Match macOS bs_trace_oidn_enabled(): only literal "oidn" selects OIDN, and
@@ -55,7 +78,8 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   if (error) goto done;
   bool need_denoise=c[BS_CAM_DENOISE_PASSES]!=0;
   bool filter_here=need_denoise && !c[BS_CAM_HISTORY_COUNT];
-  bool need_guide=filter_here || s->reveal.mode!=0u || (aov.mask&PtAovGuides)!=0;
+  bool guides=getenv("BLOODSHOT_GUIDES")!=NULL;
+  bool need_guide=filter_here || guides || s->reveal.mode!=0u || (aov.mask&PtAovGuides)!=0;
   bool need_media=(aov.mask&PtAovMedia)!=0;
   bool need_matte=(aov.mask&PtAovMatte)!=0;
   bool need_groups=(aov.mask&PtAovLightGroups)!=0;
@@ -82,6 +106,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
     if (need_guide) e.guide=malloc(sizeof(Guide)*n);
     if (need_denoise) { e.glossy=malloc(sizeof(V4)*n); tmp=malloc(sizeof(V4)*2*n); }
   }
+  e.guides=guides;
   if (need_media) e.media=malloc(sizeof(PtMedia)*n);
   if (need_matte) e.matte=malloc(sizeof(V)*n);
   if (need_groups) e.groups=malloc(sizeof(PtLightGroups)*n);
@@ -100,6 +125,11 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   plate_resolve_roi(&e,&world,c);
   error=c[BS_CAM_HISTORY_COUNT] ? pt_temporal(s,&e,tmp) : pt_raw(s,&e);
   if (error) goto done;
+  if (guides) {
+    if (!keep_guides(e.guide,n)) { error="Scene3D guides allocation failed"; goto done; }
+    // Where two things meet in a pixel, the filter of the engine wants no color.
+    for (size_t j=0;j<n;j++) if (e.guide[j].id==UINT32_MAX-1) e.guide[j].tint=rgb(1);
+  }
   uint32_t tick=(uint32_t)c[BS_CAM_SAMPLE_TICK];
   if ((aov.mask&PtAovDefault) && (error=pt_aov_write(&aov,PtAovDefault,&e,tick))) goto done;
   if (filter_here) pt_filter(&e,tmp);
@@ -109,6 +139,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   if (s->reveal.mode) pt_reveal_apply(&e,&s->reveal);
   for (size_t j=0;j<n;j++) {
     V4 v=e.output[j];
+    if (guides) v.w=e.guide[j].z;
     if (!finite3(v.xyz) || !isfinite(v.w)) { error="non-finite Scene3D sample"; goto done; }
     for (int k=0;k<4;k++)
       out[4*j+k]=bound(v[k],0,65000);
