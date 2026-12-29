@@ -175,6 +175,13 @@ Compute *bs_compute(void) {
       required.maxTextureDimension2D=want;
       dd.requiredLimits=&required;
     }
+    uint64_t most=supported.maxStorageBufferBindingSize<supported.maxBufferSize ? supported.maxStorageBufferBindingSize : supported.maxBufferSize;
+    if (most>1ull<<30) most=1ull<<30;
+    if (most>BS_STORAGE_LIMIT) {
+      required.maxStorageBufferBindingSize=required.maxBufferSize=most;
+      dd.requiredLimits=&required;
+      g->storage_limit=most;
+    }
   }
   dd.deviceLostCallbackInfo.mode=WGPUCallbackMode_AllowSpontaneous;
   dd.deviceLostCallbackInfo.callback=device_lost;
@@ -264,8 +271,8 @@ void bs_release(Storage *b) {
 }
 bool bs_reserve(Compute *gpu,Storage *buf,size_t n,WGPUBufferUsage usage) {
   if (!gpu || !gpu->device || is_lost(gpu)) return false;
-  if (!n || n>BS_STORAGE_LIMIT || (n&3)) {
-    strcpy(gpu->error,"wgpu storage buffer outside aligned 128 MiB limit");
+  if (!n || n>bs_storage_limit(gpu) || (n&3)) {
+    strcpy(gpu->error,"wgpu storage buffer outside the aligned storage limit");
     return false;
   }
   if (buf->size>=n) return true;

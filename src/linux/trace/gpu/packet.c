@@ -206,7 +206,7 @@ const char *pt_layout(const Exposure *e,Layout *p) {
     if (tables[k].texels>limit)
       return table_overflow(tables[k].name,tables[k].texels,max_rows);
   if (n+i+v+t>budget) return budget_overflow(n,i,v,t,budget);
-  uint64_t storage_limit=BS_STORAGE_LIMIT/16;
+  uint64_t storage_limit=bs_storage_limit(bs_compute())/16;
   p->paged=n>storage_limit || i>storage_limit || v>storage_limit || t>storage_limit;
   // A wide strip can spend more space on halos than on the image. Find
   // an admissible number of rows before committing to a device exposure.
@@ -223,7 +223,7 @@ const char *pt_layout(const Exposure *e,Layout *p) {
 // pose's SAH to split differently on every tap without reallocating. Larger
 // final meshes grow via the capacity check in hierarchy().
 static size_t with_slack(size_t size,size_t extra,bool paged,uint32_t max_rows) {
-  size_t limit=paged ? (size_t)PageWidth*max_rows*16 : BS_STORAGE_LIMIT;
+  size_t limit=paged ? (size_t)PageWidth*max_rows*16 : bs_storage_limit(bs_compute());
   if (size>=limit) return size;
   return extra<=limit-size ? size+extra : limit;
 }

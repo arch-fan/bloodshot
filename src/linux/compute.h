@@ -11,6 +11,7 @@ typedef struct {
   WGPUDevice device;
   WGPUQueue queue;
   bool software;
+  size_t storage_limit; // 0 for the portable one
   char adapter[256];
   char error[2048];
 } Compute;
@@ -31,6 +32,8 @@ typedef struct {
 #define BS_STORAGE_LIMIT (128ull << 20)
 #pragma GCC visibility push(hidden)
 Compute *bs_compute(void);
+// The largest storage binding of this device: 128 MiB at least, and up to 1 GiB if the adapter has it.
+static inline size_t bs_storage_limit(const Compute *g) { return g && g->storage_limit ? g->storage_limit : BS_STORAGE_LIMIT; }
 uint32_t bs_compute_max_texture_2d(void);
 WGPUComputePipeline bs_pipeline(Compute *gpu,const WGPUShaderModuleDescriptor *md,const char *entry);
 WGPUComputePipeline bs_wgsl(Compute *gpu,const char *source,const char *entry);
