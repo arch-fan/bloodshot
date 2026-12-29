@@ -116,6 +116,11 @@ blood run tools/linux_proof.blood
   trace is then the distance, and `Host.trace_guides` copies the albedo and the
   normal of the last frame, six numbers for each pixel. `BLOODSHOT_AOV_DIR`
   writes the same channels as EXR files.
+* The `wgpu` tracer uses ray queries when wgpu-native can build acceleration
+  structures, as in [`scripts/wgpu-ray-query`](../scripts/wgpu-ray-query/README.md).
+  Scenes where something other than the camera moves during the shutter keep the
+  software BVH unless `BLOODSHOT_SHUTTER_STEPS=8` is set. `BLOODSHOT_RAY_QUERY=0`
+  turns ray queries off.
 * `project preview` serves BGRA, PNG and JPEG over JSONL, and with
   `--engine metal` (macOS only) short silent pieces of video:
   `{"at":120,"frames":30,"out":"piece.mp4"}` writes fragmented 10-bit HEVC that

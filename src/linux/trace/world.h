@@ -61,6 +61,7 @@ typedef struct {
   Tree tree;
   float *posed;
   bool flat;
+  uint64_t serial; // another one each time that its shape is another
 } Mesh;
 typedef struct {
   float *vertices;

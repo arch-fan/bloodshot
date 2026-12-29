@@ -11,6 +11,7 @@ typedef struct {
   WGPUDevice device;
   WGPUQueue queue;
   bool software;
+  bool rays; // ray queries are on: trace/gpu/rays.h
   size_t storage_limit; // 0 for the portable one
   char adapter[256];
   char error[2048];
@@ -24,6 +25,8 @@ typedef struct {
 typedef struct {
   WGPUBindGroupEntry entries[6];
   unsigned count;
+  const void *const *tlas; // trace/gpu/rays.h
+  unsigned tlas_count,tlas_binding;
 } Extras;
 typedef struct {
   Storage storage;

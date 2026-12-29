@@ -600,7 +600,8 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
     let meter=hasStar && cam.stellar!=0u && cam.quality.z==0.;
     for(var j=cam.first;j<min(cam.end,pixel.samples);j++) {
         let n=Net(seed,j);
-        let t=draw(n,select(2u,4u,cam.sky.w>0. || cam.shutter.x>0.));
+        var t=draw(n,select(2u,4u,cam.sky.w>0. || cam.shutter.x>0.));
+        if(steps>0.) {t=(min(floor(t*steps),steps-1.)+.5)/steps;}
         let s=path(lens(t),p,n,t,pixel.samples);
         if(j==0u || pixel.id==paneImage) {
             pixel.normalZ=s.normalZ;

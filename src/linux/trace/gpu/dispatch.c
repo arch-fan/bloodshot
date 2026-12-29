@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "packet.h"
+#include "rays.h"
 #include "tile_policy.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -30,11 +31,19 @@ static const char pages[]={
 static const char hearth[]={
 #embed "plume.wgsl.inc"
 ,0};
-static const char kernels[]={
+static const char film[]={
 #embed "film.wgsl.inc"
-,
+,0};
+static const char hit[]={
 #embed "hit.wgsl.inc"
-,
+,0};
+static const char rope[]={
+#embed "rope.wgsl.inc"
+,0};
+static const char rays[]={
+#embed "rays.wgsl.inc"
+,0};
+static const char kernels[]={
 #embed "detail.wgsl.inc"
 ,
 #embed "texture.wgsl.inc"
@@ -70,7 +79,8 @@ static const char kernels[]={
 
 enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
        PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768, Paged=65536,
-           FireOn=131072, MediaOn=262144, GuidesOn=2097152, Cache=12 };
+           FireOn=131072, MediaOn=262144, RaysOn=524288, StepsOn=1048576,
+           GuidesOn=2097152, Cache=12 };
 typedef struct {
   uint64_t used;
   unsigned key;
@@ -197,10 +207,14 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
     const char *header=key&Paged ? pages : tables;
     size_t tlen=strlen(thermal),mlen=strlen(media_hdr),hlen=strlen(header);
+    const char *parts[]={film,hit,key&RaysOn ? rays : rope,kernels};
+    size_t bodies=0;
+    for (unsigned i=0;i<4;i++) bodies+=strlen(parts[i]);
     double at0=now_ms();
-    char *source=malloc(512+tlen+mlen+hlen+sizeof kernels);
+    char *source=malloc(512+tlen+mlen+hlen+bodies+1);
     if (!source) return NULL;
-    int n=sprintf(source,"const hasGuides=%s;\n",key&GuidesOn ? "true" : "false");
+    int n=sprintf(source,"%sconst steps=%d.;const hasGuides=%s;\n",key&RaysOn ? "enable wgpu_ray_query;\n" : "",key&StepsOn ? ShutterSteps : 0,
+                  key&GuidesOn ? "true" : "false");
     for (unsigned i=0;i<sizeof flags/sizeof flags[0];i++) {
       int written=snprintf(source+n,512-n,"const has%s=%s;\n",flags[i],key&(1u<<i) ? "true" : "false");
       if (written<0 || n+written>=512) { free(source); return NULL; }
@@ -212,7 +226,13 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     memcpy(source+pos,media_hdr,mlen);
     pos+=mlen;
     memcpy(source+pos,header,hlen);
-    memcpy(source+pos+hlen,kernels,sizeof kernels);
+    pos+=hlen;
+    for (unsigned i=0;i<4;i++) {
+      size_t len=strlen(parts[i]);
+      memcpy(source+pos,parts[i],len);
+      pos+=len;
+    }
+    source[pos]=0;
     bool ok=(p->path || (p->path=bs_wgsl(g,source,"trace"))!=NULL) &&
             (!seed || p->seed || (p->seed=bs_wgsl(g,source,"seed"))!=NULL) &&
             (!bake || p->bake || (p->bake=bs_wgsl(g,source,"bake"))!=NULL);
@@ -321,6 +341,12 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
     return "cannot allocate wgpu readback";
   }
   unsigned mask=0x1ff;
+  if (layout->rays) {
+    mask&=~(1u<<2);
+    extra.tlas=pt_rays_tlas(b);
+    extra.tlas_count=ShutterSteps;
+    extra.tlas_binding=TlasBinding;
+  }
   if (layout->paged) {
     WGPUTextureView views[]={b->nodes.view,b->indices.view,b->vertices.view,b->atlas.view};
     for (unsigned j=0;j<4;j++) {
@@ -509,6 +535,7 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
   unsigned key=capability(e);
   if (!s->device) s->device=calloc(1,sizeof(TraceBuffers));
   if (!s->device) return "cannot allocate wgpu path state";
+  if (layout.rays) key|=pt_rays_move(e->world) ? RaysOn|StepsOn : RaysOn;
   if (layout.paged) key|=Paged;
   err=trace(g,s->device,key,e,&layout);
   *active=!err;

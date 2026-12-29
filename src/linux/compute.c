@@ -2,6 +2,10 @@
 // Validation errors, including shader translation failures, go back to the
 // requesting author. Do not continue with an invalid wgpu object.
 #include "compute.h"
+#if __has_include(<webgpu/ray_query.h>)
+#include <webgpu/ray_query.h>
+#define BS_RAY_QUERY 1
+#endif
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -183,6 +187,16 @@ Compute *bs_compute(void) {
       g->storage_limit=most;
     }
   }
+#ifdef BS_RAY_QUERY
+  const char *use=getenv("BLOODSHOT_RAY_QUERY");
+  WGPUFeatureName query=(WGPUFeatureName)WGPUNativeFeature_RayQuery;
+  if (!(use && !strcmp(use,"0")) && wgpuAdapterHasFeature(w.adapter,query)) {
+    dd.requiredFeatures=&query;
+    dd.requiredFeatureCount=1;
+    g->rays=true;
+  }
+  if (getenv("BLOODSHOT_GPU_INFO")) fprintf(stderr,"compute: ray queries %s\n",g->rays ? "on" : "off");
+#endif
   dd.deviceLostCallbackInfo.mode=WGPUCallbackMode_AllowSpontaneous;
   dd.deviceLostCallbackInfo.callback=device_lost;
   dd.deviceLostCallbackInfo.userdata1=&tls_compute;
@@ -325,7 +339,13 @@ bool bs_dispatch_inputs(Compute *gpu,WGPUCommandEncoder enc,WGPUComputePipeline 
   bg.layout=wgpuComputePipelineGetBindGroupLayout(pipe,0);
   if (!bg.layout) return false;
   bg.entries=entries; bg.entryCount=count;
-  WGPUBindGroup group=wgpuDeviceCreateBindGroup(gpu->device,&bg);
+  WGPUBindGroup group;
+#ifdef BS_RAY_QUERY
+  if (extra && extra->tlas_count)
+    group=wgpuDeviceCreateBindGroupWithTlas(gpu->device,&bg,extra->tlas_binding,(const WGPUTlas *)extra->tlas,extra->tlas_count);
+  else
+#endif
+  group=wgpuDeviceCreateBindGroup(gpu->device,&bg);
   wgpuBindGroupLayoutRelease(bg.layout);
   if (!group) return false;
   WGPUComputePassEncoder pass=wgpuCommandEncoderBeginComputePass(enc,NULL);

@@ -1,0 +1,39 @@
+--- a/src/conv.rs
++++ b/src/conv.rs
+@@ -494,7 +494,7 @@
+             // TODO(wgpu.h)
+             memory_hints: Default::default(),
+             trace: Default::default(),
+-            experimental_features: wgt::ExperimentalFeatures::disabled(),
++            experimental_features: unsafe { wgt::ExperimentalFeatures::enabled() },
+         },
+         match des.uncapturedErrorCallbackInfo.callback {
+             None => None,
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -32,6 +32,7 @@
+ 
+ pub mod conv;
+ pub mod logging;
++pub mod ray_query;
+ pub mod unimplemented;
+ pub mod utils;
+ 
+@@ -857,6 +858,17 @@
+         ),
+     };
+ 
++    let mut desc = desc;
++    if desc.required_features.contains(wgt::Features::EXPERIMENTAL_RAY_QUERY) {
++        // webgpu.h has no names for these limits, and their default is zero.
++        let most = &adapter_limits;
++        let limits = &mut desc.required_limits;
++        limits.max_blas_primitive_count = most.max_blas_primitive_count;
++        limits.max_blas_geometry_count = most.max_blas_geometry_count;
++        limits.max_tlas_instance_count = most.max_tlas_instance_count;
++        limits.max_acceleration_structures_per_shader_stage =
++            most.max_acceleration_structures_per_shader_stage;
++    }
+     let result = context.adapter_request_device(adapter_id, &desc, None, None);
+     match result {
+         Ok((device_id, queue_id)) => {

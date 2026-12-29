@@ -154,6 +154,8 @@ bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices) {
   }
   bool ok=pt_build(&mesh->tree,boxes,n);
   free(boxes);
+  static uint64_t serials;
+  mesh->serial=__atomic_add_fetch(&serials,1,__ATOMIC_RELAXED);
   return ok;
 }
 

@@ -24,6 +24,8 @@ typedef struct TraceBuffers {
   int sky;
   uint32_t *roots;
   size_t node_count,index_count,pose_word;
+  struct Rays *rays; // acceleration structures, when the card has ray queries: rays.h
+  bool laid_for_rays; // what is in `indices`: triangles alone, or the rope tree
 } TraceBuffers;
 
 // Exact counts include the cached prefix and each posed mesh instance.
@@ -31,7 +33,7 @@ typedef struct TraceBuffers {
 typedef struct {
   size_t nodes,words,vertices,sky,texels;
   unsigned rows;
-  bool paged;
+  bool paged,rays;
 } Layout;
 
 // film.wgsl.inc. Chunks use aligned uniform offsets, not queue writes to

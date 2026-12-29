@@ -2,6 +2,7 @@
 // A leaf references a count plus either IDs or triples of absolute vertex
 // indices and the local triangle ID (the stable equal-t tie breaker).
 #include "packet.h"
+#include "rays.h"
 #include "../fuzz.h"
 #include "../reservoir.h"
 #include "../probes.h"
@@ -155,6 +156,12 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   if (e->width>65535*8) return "Scene3D width exceeds wgpu dispatch limit";
   if (w->count*sizeof(DrawPacket)>BS_STORAGE_LIMIT) return "Scene3D draws exceed a 128 MiB wgpu binding";
   *p=(Layout){.words=FuzzWords,.vertices=bank->packed_nv/8};
+  p->rays=bs_compute()->rays && pt_rays_fit(w);
+  if (p->rays) {
+    // No nodes. Four words for each triangle: its three vertices and its own ID, as in a leaf.
+    p->nodes=1;
+    for (size_t j=0;j<bank->ns/4;j++) p->words=sat_add_sz(p->words,4ull*(bank->meshes[j].span.length/3));
+  } else {
   // Align the final BLAS as well as the end of the bank. If a pose
   // replaces it, its first leaf never shares a texel with the prefix.
   size_t last=bank->ns/4-1;
@@ -171,6 +178,7 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   }
   p->nodes=sat_add_sz(p->nodes,w->tree.used);
   p->words=aligned(sat_add_sz(p->words,(uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2));
+  }
   const Maps *m=w->maps;
   p->sky=sat_add_sz(0,2ull*m->used);
   for (unsigned j=0;j<2*m->used;j++) {
@@ -227,8 +235,44 @@ static size_t with_slack(size_t size,size_t extra,bool paged,uint32_t max_rows) 
   if (size>=limit) return size;
   return extra<=limit-size ? size+extra : limit;
 }
+// With ray queries: the vertices of each triangle, for the shading of a hit, and the acceleration structures.
+static const char *corners(Compute *g,TraceBuffers *b,const World *w,const Layout *p,DrawPacket *draws) {
+  const Bank *bank=w->bank;
+  size_t meshes=bank->ns/4;
+  if (b->bank_version!=bank->version || b->nodes.view || !b->nodes.capacity) {
+    b->bank_version=0;
+    uint32_t *roots=realloc(b->roots,meshes*4);
+    if (!roots) return "cannot allocate mesh roots";
+    b->roots=roots;
+    if (!pt_reserve(g,&b->nodes,false,p->nodes*sizeof(Node)) || !pt_reserve(g,&b->indices,false,p->words*4) ||
+        !pt_reserve(g,&b->vertices,false,p->vertices*32)) return "cannot reserve Scene3D geometry";
+    uint32_t *words=malloc(p->words*4);
+    if (!words) return "cannot pack Scene3D geometry";
+    memcpy(words,k_fuzz_ltc,sizeof k_fuzz_ltc);
+    size_t n=FuzzWords;
+    for (size_t j=0;j<meshes;j++) {
+      Span s=bank->meshes[j].span;
+      const uint32_t *ix=bank->indices+s.index;
+      roots[j]=n;
+      for (uint32_t k=0;k<s.length/3;k++) {
+        for (int a=0;a<3;a++) words[n++]=s.start+*ix++;
+        words[n++]=k;
+      }
+    }
+    pt_write(g,&b->indices,0,words,n*4);
+    free(words);
+    pt_write(g,&b->vertices,0,bank->vertices,bank->packed_nv*4);
+    b->bank_version=bank->version;
+  }
+  for (unsigned j=0;j<w->count;j++) draws[j].mesh=b->roots[w->objects[j].mesh];
+  return pt_rays_build(g,b,w);
+}
 static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Layout *p,
                              DrawPacket *draws,Batch *batch) {
+  // The same bank is laid out in another way for each of the two.
+  if (b->laid_for_rays!=p->rays) b->bank_version=0;
+  b->laid_for_rays=p->rays;
+  if (p->rays) return corners(g,b,w,p,draws);
   const Bank *bank=w->bank;
   size_t meshes=bank->ns/4;
   size_t nodes=p->nodes*sizeof(Node),words=p->words*4,vertices=p->vertices*32;
