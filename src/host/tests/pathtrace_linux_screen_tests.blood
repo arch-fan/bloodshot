@@ -1,0 +1,66 @@
+/// A softbox that plays a picture (`Scene3D.screen`): the camera sees the sharp
+/// picture, `seen` times as bright, and the scene gets the light of the other map.
+namespace bloodshot
+
+priv fn screen_map(mut g: Geometry3D, left: [u8; 4], right: [u8; 4]) -> Map3D fails { Error } {
+    let rgba: Vec<u8> = []
+    for _y in 0..16u32 {
+        for x in 0..16u32 {
+            for c in if x < 8u32 { left } else { right } { rgba.push(c) }
+        }
+    }
+    g.image(16u32, 16u32, rgba.view_of())?.clamp()
+}
+
+priv fn screen_trace(seen: f32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let green: [u8; 4] = [0u8, 255u8, 0u8, 255u8]
+    let light = screen_map(mut g, green, green)?
+    let picture = screen_map(mut g, [255u8, 0u8, 0u8, 255u8], [0u8, 0u8, 255u8, 255u8])?
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 50.0 },
+        Trace3D { sample_key: .Some(11u64), spp: 64u32, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0 },
+    )
+    s.screen(panel, v3(0.0, 0.0, 0.0), v3(3.0, 0.0, 0.0), v3(0.0, 2.0, 0.0), v3(2.0, 2.0, 2.0), light, picture, seen)
+    s.instance(panel, Transform3D.at(v3(0.0, -1.5, 1.0)).pitch(-std.f32.PI * 0.5).scaled(6.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 0.9 })
+    let pixels = std.buf.filled<f32>(64 * 64 * 4, 0.0)
+    let rgba = std.buf.slice_mut<f32>(mut pixels, 0, 64 * 64 * 4)
+    if Host.pathtrace_linear_mat_ext(g.vertices, g.indices, g.spans, g.maps, s.params,
+        s.mat_exts.data, s.mat_exts.ext_of_draw, 64u32, 64u32, mut rgba) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "screen trace failed"))
+    }
+    rgba.to_vec()
+}
+
+priv fn screen_mean(px: [f32], x0: u64, x1: u64, y0: u64, y1: u64) -> V3 {
+    let sum = v3(0.0, 0.0, 0.0)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let o = (y * 64 + x) * 4
+            sum = sum.add(v3(px[o], px[o + 1], px[o + 2]))
+        }
+    }
+    sum.mul(1.0 / ((x1 - x0) * (y1 - y0)).to_f32())
+}
+
+test "bloodshot.gpu: a softbox plays one picture to the camera and another to the scene" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let once = screen_trace(1.0)?
+        let half = screen_trace(0.5)?
+        let red = screen_mean(once.view_of(), 14, 28, 24, 36)
+        let blue = screen_mean(once.view_of(), 36, 50, 24, 36)
+        assert std.f32.abs(red.x - 2.0) < 0.02 && red.y < 0.02 && red.z < 0.02
+        assert std.f32.abs(blue.z - 2.0) < 0.02 && blue.x < 0.02 && blue.y < 0.02
+        // `seen` is for the camera only: the floor keeps its light.
+        let dim = screen_mean(half.view_of(), 14, 28, 24, 36)
+        assert std.f32.abs(dim.x - 1.0) < 0.02
+        let floor = screen_mean(once.view_of(), 16, 48, 56, 63)
+        let same = screen_mean(half.view_of(), 16, 48, 56, 63)
+        assert floor.y > 0.02 && floor.x < floor.y * 0.02 && floor.z < floor.y * 0.02
+        assert std.f32.abs(floor.y - same.y) < 1.0e-6
+    }
+}

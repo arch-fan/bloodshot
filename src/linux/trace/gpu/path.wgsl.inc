@@ -210,6 +210,10 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             let ss=lampSpecScale(m);
             let ds=lampDiffScale(m);
             if(ss<1. || ds<1.) {flux*=mix(vec3f(ds),vec3f(ss),lastGloss);}
+            if(hasMaps && depth==0u && m.finish.w==1. && m.maps.x!=0.) {
+                let pitch=hit.t*spread*min(1.,cam.mapPitch*max(0.,dot(r.d,lens0.axes[2])));
+                flux=screened(hit.id,r,hit.t,pitch,lens0.axes);
+            }
             let value=weight*flux*k;
             if(hasStar && depth==0u && m.finish.w==4. && sample.id!=paneImage) {
                 sample.meter=dot(value,vec3f(.6,.32,.08));

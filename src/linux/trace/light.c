@@ -236,6 +236,12 @@ V pt_emitted(const World *w,const Object *o,V p,V outgoing) {
     return m->emit.xyz*sq(cosf(PI*q.x)*cosf(PI*q.y));
   }
   if (m->finish.w==4) return pt_continuum(m,unit(p-m->origin.xyz),outgoing);
+  if (m->finish.w==1 && m->pbr.y) {
+    // A softbox that plays a film: its picture is the light that it gives.
+    V q=project(o->dual,p-m->origin.xyz);
+    V2 none={0};
+    return m->emit.xyz*pt_tex(w->maps,m->pbr.y,true,(V2){q.x+.5f,.5f-q.y},none,none);
+  }
   return m->emit.xyz;
 }
 static float uniform_pdf(const Object *o,float pick,V d,float dist) {

@@ -195,6 +195,12 @@ static inline __attribute__((always_inline)) V path(
         if (eye && !depth && mask==Primary) eye->transmittance*=ct;
       }
       V flux=pt_emitted(w,o,r.o+h.t*r.d,-r.d);
+      if (!depth && m->finish.w==1 && m->maps.x) {
+        // What the camera itself sees of a softbox that plays a film: a sharp picture.
+        V q=project(o->dual,r.o+h.t*r.d-m->origin.xyz);
+        V2 none={0};
+        flux=m->emit.xyz*m->lamp.x*pt_tex(w->maps,m->maps.x,true,(V2){q.x+.5f,.5f-q.y},none,none);
+      }
       if (pt_is_sphere_hit(w,h.id)) flux*=pt_sphere_tint(w->spheres,h.tri);
       float ss=pt_lamp_specular_scale(m),ds=pt_lamp_diffuse_scale(m);
       if (ss<1.f || ds<1.f) flux*=rgb(ds)+(ss-ds)*last_gloss;

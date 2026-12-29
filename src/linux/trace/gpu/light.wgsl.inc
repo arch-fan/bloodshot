@@ -113,7 +113,25 @@ fn emitted(id:u32,p:vec3f,dir:vec3f)->vec3f {
         }
         return m.emit.xyz*k;
     }
+    if(hasMaps && m.finish.w==1. && m.pbr.y!=0.) {
+        // A softbox that plays a film: its picture is the light that it gives.
+        let q=p-m.offset.xyz;
+        let index=u32(m.pbr.y);
+        let info=texelAt(2u*((index&4095u)-1u)+1u);
+        return m.emit.xyz*bilinear(info.z,info.xy,vec2f(.5+dot(m.nx.xyz,q),.5-dot(m.ny.xyz,q)),index>>12u);
+    }
     return m.emit.xyz;
+}
+// What the camera itself sees of that softbox: a sharp picture, and how bright it is beside its light.
+fn screened(id:u32,r:Ray,t:f32,width:f32,frame:mat3x3f)->vec3f {
+    let m=objects[id];
+    let q=r.o+r.d*t-m.offset.xyz;
+    let flip=vec2f(1.,-1.);
+    let k=width/max(.05,abs(dot(r.d,m.z.xyz)))*flip;
+    let uv=UV(vec2f(.5+dot(m.nx.xyz,q),.5-dot(m.ny.xyz,q)),
+              k*vec2f(dot(m.nx.xyz,frame[0]),dot(m.ny.xyz,frame[0])),
+              k*vec2f(dot(m.nx.xyz,frame[1]),dot(m.ny.xyz,frame[1])));
+    return m.emit.xyz*m.lamp.x*textureMap(m.maps.x,true,uv);
 }
 fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
     var low=0u;

@@ -8,6 +8,16 @@ pub fn Scene3D.softbox(mut s: Scene3D, panel: MeshId, center: V3, u: V3, v: V3, 
     scene3d_place_mesh(mut s, panel, m, Material3D { emission: radiance }, DRAW_KIND_SOFTBOX)
 }
 
+/// A softbox that plays a picture, as a television does. The scene gets the light of
+/// `light`, which can be small and soft, and the camera itself sees `picture`, `seen` times as
+/// bright. Linux and Windows tracers only; MetalRT draws a plain softbox.
+pub fn Scene3D.screen(mut s: Scene3D, panel: MeshId, center: V3, u: V3, v: V3, radiance: V3, light: Map3D, picture: Map3D, seen: f32) {
+    let m = Transform3D { origin: center, x: u, y: v, z: u.cross(v).unit() }
+    scene3d_place_mesh(mut s, panel, m, Material3D { emission: radiance, emissive_map: light, albedo_map: picture }, DRAW_KIND_SOFTBOX)
+    // What scatters off a softbox is nothing: its word holds how bright the picture is.
+    s.params[s.params.len() - INST_WORDS + 76u64] = seen
+}
+
 /// A white, tinted or negative fill card: a real diffuse reflector on
 /// indirect paths, flagged out of the camera and direct-light shadow rays.
 /// Reflectance is linear. It returns only light falling on the card.
