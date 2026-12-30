@@ -95,9 +95,10 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
       if ((s[ns-3]&PaintBit) && !paint_valid(tail+8*pose_vertices(s[ns-3]),s[ns-3]&CountMask))
         return "Scene3D paint outside [0,1]";
       Mesh m={.span=b->meshes[last].span};
-      if (!pt_mesh(&m,tail,in.i)) return "cannot rebuild Scene3D pose";
+      if (!pt_mesh_rough(&m,tail,in.i)) return "cannot rebuild Scene3D pose";
       pt_free_tree(&b->meshes[last].tree);
       b->meshes[last]=m;
+      b->rough=true;
       memcpy(b->vertices+cut,tail,4*(nv-cut));
       b->version++;
       return NULL;
@@ -144,7 +145,8 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
     }
     Mesh *m=next.meshes+k/4;
     m->span=(Span){s[k],s[k+1],s[k+2],s[k+3]};
-    if (!keep_tree(b,m,k/4,&next) && !pt_mesh(m,next.vertices+8*s[k],in.i)) goto oom;
+    if (!keep_tree(b,m,k/4,&next) && !pt_mesh_rough(m,next.vertices+8*s[k],in.i)) goto oom;
+    next.rough|=m->rough;
   }
   clear(b);
   *b=next;

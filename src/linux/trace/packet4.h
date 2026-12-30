@@ -175,6 +175,7 @@ static void prepare(Tree *tree,const Bank *bank,Span span,size_t *available) {
 // meshes fall through to the same scalar traversal as the generic PSO.
 void pt_packs(World *w) {
   const Bank *bank=w->bank;
+  pt_refine(bank);
   size_t budget=96<<20;
   for (unsigned j=0;j<bank->ns/4;j++) {
     const Tree *t=&bank->meshes[j].tree;

@@ -2,6 +2,11 @@
 // vec3/u32 pairs); both implementations use the same bounds and tie order.
 #include "packet4.h"
 #include "sampling.h"
+#ifdef _WIN32
+#include "../../win/compat.h"
+#else
+#include <pthread.h>
+#endif
 
 static _Thread_local uint32_t cov_key;
 void pt_set_coverage_key(uint32_t key) { cov_key=key; }
@@ -51,6 +56,12 @@ static inline unsigned bin(Box b,unsigned k,float scale,float base) {
   if (!isfinite(x)) return x>0 ? Bins-1 : 0;
   return (unsigned)bound(x,0,Bins-1);
 }
+static Node leaf(Box box,unsigned first,unsigned n) {
+  // Expand conservatively even for a zero-width panel.
+  V pad=vmax(rgb(1.e-7f),vmax(vabs(box.min),vabs(box.max))*0x1p-20f);
+  V a=box.min-pad,b=box.max+pad;
+  return (Node){{a.x,a.y,a.z},first,{b.x,b.y,b.z},n};
+}
 static void split(Tree *t,const Box *boxes,unsigned node,unsigned first,unsigned n,unsigned depth) {
   uint32_t *ids=t->order+first;
   Box box=empty_box(), c=empty_box();
@@ -60,10 +71,7 @@ static void split(Tree *t,const Box *boxes,unsigned node,unsigned first,unsigned
     c=include(c,b.max+b.min);
   }
   Node *out=t->nodes+node;
-  // Expand conservatively even for a zero-width panel.
-  V pad=vmax(rgb(1.e-7f),vmax(vabs(box.min),vabs(box.max))*0x1p-20f);
-  V a=box.min-pad,b=box.max+pad;
-  *out=(Node){{a.x,a.y,a.z},first,{b.x,b.y,b.z},n};
+  *out=leaf(box,first,n);
   if (n<=4 || depth==TreeDepth) return;
   unsigned axis=0,cut=0;
   float best=FLT_MAX,scale=0;
@@ -133,30 +141,76 @@ bool pt_build(Tree *t,const Box *boxes,uint32_t n) {
   return true;
 }
 
-bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices) {
+static Box triangle_box(const Span s,const float *v,const uint32_t *ix) {
+  Box b=empty_box();
+  for (unsigned j=0;j<3;j++) {
+    const float *p=v+8*ix[j];
+    b=include(b,load3(p));
+    if (s.count & MotionBit) b=include(b,load3(p+8*(s.count & CountMask)));
+  }
+  return b;
+}
+static bool grow(Mesh *mesh,const float *v,const uint32_t *indices) {
   const Span s=mesh->span;
   unsigned n=s.length/3;
   Box *boxes=malloc(n*sizeof(Box));
   if (!boxes) return false;
-  mesh->flat=!(s.count&MotionBit);
-  for (unsigned i=0;i<n;i++) {
-    Box b=empty_box();
-    for (unsigned j=0;j<3;j++) {
-      const float *p=v+8*indices[s.index+3*i+j];
-      b=include(b,load3(p));
-      if (mesh->flat && j) {
-        const float *q=v+8*indices[s.index+3*i];
-        mesh->flat=p[3]==q[3] && p[4]==q[4] && p[5]==q[5];
-      }
-      if (s.count & MotionBit) b=include(b,load3(p+8*(s.count & CountMask)));
-    }
-    boxes[i]=b;
-  }
+  for (unsigned i=0;i<n;i++) boxes[i]=triangle_box(s,v,indices+s.index+3*i);
   bool ok=pt_build(&mesh->tree,boxes,n);
   free(boxes);
+  return ok;
+}
+static void shape(Mesh *mesh,const float *v,const uint32_t *indices) {
+  const Span s=mesh->span;
+  mesh->flat=!(s.count&MotionBit);
+  for (unsigned i=0;i<s.length && mesh->flat;i+=3) {
+    const uint32_t *ix=indices+s.index+i;
+    const float *a=v+8*ix[0],*b=v+8*ix[1],*c=v+8*ix[2];
+    mesh->flat=a[3]==b[3] && a[4]==b[4] && a[5]==b[5] && a[3]==c[3] && a[4]==c[4] && a[5]==c[5];
+  }
   static uint64_t serials;
   mesh->serial=__atomic_add_fetch(&serials,1,__ATOMIC_RELAXED);
-  return ok;
+}
+bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices) {
+  shape(mesh,v,indices);
+  return grow(mesh,v,indices);
+}
+// Ray queries walk the trees of the card, and ask these ones only for the box of
+// the mesh. One leaf with all the triangles has it, and is a right tree, only slow.
+bool pt_mesh_rough(Mesh *mesh,const float *v,const uint32_t *indices) {
+  const Span s=mesh->span;
+  unsigned n=s.length/3;
+  shape(mesh,v,indices);
+  mesh->tree=(Tree){.nodes=malloc(sizeof(Node)),.order=malloc(n*4ull),.used=1};
+  if (!mesh->tree.nodes || !mesh->tree.order) { pt_free_tree(&mesh->tree); return false; }
+  Box box=empty_box();
+  for (unsigned i=0;i<n;i++) {
+    Box b=triangle_box(s,v,indices+s.index+3*i);
+    box=merge(box,b);
+    mesh->tree.order[i]=i;
+  }
+  mesh->tree.nodes[0]=leaf(box,0,n);
+  mesh->rough=true;
+  return true;
+}
+// Who is going to walk them calls this first. Without memory they stay as they are.
+void pt_refine(const Bank *whose) {
+  if (!__atomic_load_n(&whose->rough,__ATOMIC_ACQUIRE)) return;
+  static pthread_mutex_t mu=PTHREAD_MUTEX_INITIALIZER;
+  Bank *bank=(Bank *)whose;
+  pthread_mutex_lock(&mu);
+  for (size_t j=0;bank->rough && j<bank->ns/4;j++) {
+    Mesh *m=bank->meshes+j;
+    if (!m->rough) continue;
+    Mesh fine=*m;
+    if (grow(&fine,bank->vertices+8ull*m->span.start,bank->indices)) {
+      pt_free_tree(&m->tree);
+      m->tree=fine.tree;
+    }
+    m->rough=false;
+  }
+  __atomic_store_n(&bank->rough,false,__ATOMIC_RELEASE);
+  pthread_mutex_unlock(&mu);
 }
 
 // Transform a ray (not its endpoints) into each object's frame. Do not
@@ -229,6 +283,7 @@ static inline bool instances(const World *w,Ray r,float time,float start,uint32_
   return false;
 }
 Hit pt_hit(const World *w,Ray r,float time,uint32_t mask,float start,float end) {
+  pt_refine(w->bank);
   Hit h=miss(end);
   bool any=mask==Shadow && !w->panes;
   uint32_t rkey=w->alpha ? ray_cov_key(r) : 0u;

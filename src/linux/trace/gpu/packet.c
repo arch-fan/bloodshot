@@ -162,6 +162,7 @@ const char *pt_layout(const Exposure *e,Layout *p) {
     p->nodes=1;
     for (size_t j=0;j<bank->ns/4;j++) p->words=sat_add_sz(p->words,4ull*(bank->meshes[j].span.length/3));
   } else {
+  pt_refine(bank);
   // Align the final BLAS as well as the end of the bank. If a pose
   // replaces it, its first leaf never shares a texel with the prefix.
   size_t last=bank->ns/4-1;

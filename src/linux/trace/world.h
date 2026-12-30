@@ -61,6 +61,7 @@ typedef struct {
   Tree tree;
   float *posed;
   bool flat;
+  bool rough; // its tree is one leaf with all of it: see pt_refine
   uint64_t serial; // another one each time that its shape is another
 } Mesh;
 typedef struct {
@@ -70,6 +71,7 @@ typedef struct {
   uint32_t packed_nv; // float words including the active groom poses
   Mesh *meshes;
   bool deform,grooms;
+  bool rough; // some of its meshes are
   uint64_t version,prefix;
 } Bank;
 typedef struct Facet Facet;
@@ -183,6 +185,8 @@ void pt_packs(World *world);
 void pt_free_tree(Tree *tree);
 bool pt_build(Tree *tree,const Box *boxes,uint32_t count);
 bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices);
+bool pt_mesh_rough(Mesh *mesh,const float *v,const uint32_t *indices);
+void pt_refine(const Bank *bank);
 void pt_set_coverage_key(uint32_t key);
 Hit pt_hit(const World *w, Ray r,float time,uint32_t mask,float start,float end);
 const char *pt_chart(const float *c,uint64_t nc,float *out,uint64_t n);
