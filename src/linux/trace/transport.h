@@ -131,8 +131,8 @@ typedef struct {
   const float *backdrop;
   V4 *output;
   V4 *glossy;
-  bool has_glossy,denoised;
-  const V4 *denoised_out;
+  bool has_glossy,denoised,shafts_done;
+  const V4 *denoised_out,*shafts_out;
   Guide *guide;
   bool guides; // a film asked for them, so where two things meet they are a mean
   PtMedia *media;
@@ -200,6 +200,7 @@ V pt_fiber_scatter(const Fiber *f,V axis,float x,float y,float z);
 V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned key,Surface *s,Lobes *l);
 V pt_film(const Material *m,float cosine);
 void pt_init_ggx(void);
+void pt_init_ggx_aniso(void);
 const void *pt_energy(size_t *n);
 const char *pt_vulkan(Scene *s,Exposure *e,bool force);
 const char *pt_gpu(Scene *s,Exposure *e,bool *active);

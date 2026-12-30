@@ -31,13 +31,22 @@ Surface surfaceAt(Hit h,Ray r,float width,mat3 frame,bool raster) {
     vec2 st=a.b.zw,u=b.b.zw-st,v=c.b.zw-st;
     float det=u.x*v.y-u.y*v.x;
     mat3 f=tangent(n,(ab*v.y-ac*u.y)*(det<0. ? -1. : 1.),(ac*u.x-ab*v.x)*det);
-    Surface s=Surface(f,f,r.o+h.t*r.d,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,m.emit.w,1.,width,front);
+    vec3 lp=(1.-h.uv.x-h.uv.y)*a.a.xyz+h.uv.x*b.a.xyz+h.uv.y*c.a.xyz;
+    vec3 span=max(abs(a.a.xyz),max(abs(b.a.xyz),abs(c.a.xyz)));
+    vec3 werr=abs(tr[0])*span.x+abs(tr[1])*span.y+abs(tr[2])*span.z;
+    float err=dot(abs(g),werr)/524288.;
+    Surface s=Surface(f,f,m.offset.xyz+tr*lp,g,m.base.xyz,m.emit.xyz,m.base.w,m.optic.y,m.emit.w,1.,width,err,front);
     vec2 paint=vec2(0);
     if (hasPaint && (m.mask&0x40000000u)!=0u) {
         uvec3 p=ix+(m.mask&0x1fffffffu);
         Vertex x=vertices[p.x],y=vertices[p.y],z=vertices[p.z];
         s.base*=x.a.xyz+(y.a.xyz-x.a.xyz)*h.uv.x+(z.a.xyz-x.a.xyz)*h.uv.y;
-        paint=x.b.zw+(y.b.zw-x.b.zw)*h.uv.x+(z.b.zw-x.b.zw)*h.uv.y;
+        // Paint3D word 7 holds metallic_delta in [-1, 1], or 2 + alpha in [2, 3]
+        // for per-vertex coverage alpha (metallic_delta == 0; bs_paint_metallic_delta).
+        vec2 dx=vec2(x.b.z,x.b.w>=2. ? 0. : x.b.w);
+        vec2 dy=vec2(y.b.z,y.b.w>=2. ? 0. : y.b.w);
+        vec2 dz=vec2(z.b.z,z.b.w>=2. ? 0. : z.b.w);
+        paint=dx+(dy-dx)*h.uv.x+(dz-dx)*h.uv.y;
     }
     float variance=0.,coatVar=0.;
     if (hasMaps) {

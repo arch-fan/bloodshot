@@ -31,9 +31,9 @@ typedef struct TraceBuffers {
 // Exact counts include the cached prefix and each posed mesh instance.
 // Keep the sizes on the host; no bounds decision depends on the driver.
 typedef struct {
-  size_t nodes,words,vertices,sky,texels;
+  size_t nodes,words,vertices,sky,texels,light_tree_words;
   unsigned rows;
-  bool paged,rays;
+  bool paged,rays,mat_ext;
 } Layout;
 
 #pragma GCC visibility push(hidden)

@@ -4,6 +4,7 @@
 #include "packet.h"
 #include "rays.h"
 #include "../fuzz.h"
+#include "../../../gpu/light_tree.h"
 #include "../reservoir.h"
 #include "../probes.h"
 #include <stdio.h>
@@ -126,14 +127,21 @@ static const Mips *bound_role(const Maps *m,unsigned j) {
   const Image *image=m->images+j/2;
   return image->active&(1u<<(j%2)) ? &image->role[j%2] : &empty;
 }
-static bool mat_ext_active(const BsMatExt *ext,bool visible) {
+static bool mat_ext_unsupported(const BsMatExt *ext,bool visible) {
   // pt_mediums_attach clears mask on optically inactive ior==1 null-medium boxes
   // so they can stay on wgpu; guard any still-visible medium_id defensively.
-  return ext && (ext->present_bits || ext->matte_group || ext->weather_flags ||
+  // World-space triplanar_scale (BS_WEATHER_TRIPLANAR) and specular_aa run on wgpu.
+  return ext && (ext->present_bits || ext->matte_group ||
+                 (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
                  (visible && ext->medium_id) ||
-                 ext->triplanar_scale!=0.f || ext->dielectric_priority ||
+                 ext->dielectric_priority ||
                  ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
-                 ext->specular_aa!=0.f || ext->sheer || ext->fiber_tt || ext->fiber_tint);
+                 ext->sheer || ext->fiber_tt || ext->fiber_tint);
+}
+static bool mat_ext_wgpu(const Object *o) {
+  const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
+  return ext && (((ext->weather_flags&BS_WEATHER_TRIPLANAR) && ext->triplanar_scale>0.f) ||
+                 ext->specular_aa>0.f);
 }
 const char *pt_layout(const Exposure *e,Layout *p) {
   const World *w=e->world;
@@ -156,17 +164,21 @@ const char *pt_layout(const Exposure *e,Layout *p) {
     const char *mode=getenv("BLOODSHOT_TRACE");
     if (!mode || strcmp(mode,"wgpu")) return "Scene3D matte AOV is unsupported on wgpu";
   }
-  for (unsigned j=0;j<w->count;j++)
-    if (mat_ext_active(w->objects[j].ext,w->objects[j].mask!=0u))
+  bool has_ext=false;
+  for (unsigned j=0;j<w->count;j++) {
+    if (mat_ext_unsupported(w->objects[j].ext,w->objects[j].mask!=0u))
       return "Scene3D MatExt is unsupported on wgpu";
+    if (mat_ext_wgpu(w->objects+j)) has_ext=true;
+  }
   if (e->width>65535*8) return "Scene3D width exceeds wgpu dispatch limit";
   if (w->count*sizeof(DrawPacket)>BS_STORAGE_LIMIT) return "Scene3D draws exceed a 128 MiB wgpu binding";
-  *p=(Layout){.words=FuzzWords,.vertices=bank->packed_nv/8};
+  *p=(Layout){.words=FuzzWords,.vertices=bank->packed_nv/8,.mat_ext=has_ext};
   p->rays=bs_compute()->rays && pt_rays_fit(w);
   if (p->rays) {
     // No nodes. Four words for each triangle: its three vertices and its own ID, as in a leaf.
     p->nodes=1;
     for (size_t j=0;j<bank->ns/4;j++) p->words=sat_add_sz(p->words,4ull*(bank->meshes[j].span.length/3));
+    p->words=aligned(p->words);
   } else {
   pt_refine(bank);
   // Align the final BLAS as well as the end of the bank. If a pose
@@ -185,8 +197,15 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   }
   p->nodes=sat_add_sz(p->nodes,w->tree.used);
   uint64_t tlas_words=w->tree.used ? (uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2 : 0ull;
-  p->words=aligned(sat_add_sz(p->words,tlas_words));
+  p->words=sat_add_sz(p->words,tlas_words);
   }
+  uint64_t ext_words=has_ext ? 2ull*w->count : 0ull;
+  if (w->light_tree) {
+    const BsLightTreeHeader *hdr=(const BsLightTreeHeader *)w->light_tree;
+    size_t lt_bytes=bs_light_tree_buffer_size(hdr->finite_count,hdr->light_count,hdr->distant_count,NULL,NULL);
+    p->light_tree_words=lt_bytes/4u;
+  }
+  p->words=aligned(sat_add_sz(sat_add_sz(p->words,ext_words),p->light_tree_words));
   const Maps *m=w->maps;
   p->sky=sat_add_sz(0,2ull*m->used);
   for (unsigned j=0;j<2*m->used;j++) {
@@ -246,11 +265,34 @@ static size_t with_slack(size_t size,size_t extra,size_t limit) {
   if (size>=limit) return size;
   return extra<=limit-size ? size+extra : limit;
 }
+// What the materials and the lights ask for goes behind the geometry, `at` words from the start of the table.
+static size_t tail(uint32_t *words,size_t at,const World *w,const Layout *p,Batch *batch) {
+  size_t n=0;
+  batch->ext_base=0;
+  if (p->mat_ext) {
+    batch->ext_base=(uint32_t)at;
+    for (unsigned j=0;j<w->count;j++) {
+      const Object *o=w->objects+j;
+      const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
+      float tri=(ext && (ext->weather_flags&BS_WEATHER_TRIPLANAR)) ? ext->triplanar_scale : 0.f;
+      float aa=ext ? ext->specular_aa : 0.f;
+      memcpy(words+n++,&tri,sizeof tri);
+      memcpy(words+n++,&aa,sizeof aa);
+    }
+  }
+  batch->light_tree=0;
+  if (p->light_tree_words) {
+    batch->light_tree=(uint32_t)(at+n);
+    memcpy(words+n,w->light_tree,p->light_tree_words*4);
+    n+=p->light_tree_words;
+  }
+  return n;
+}
 // With ray queries: the vertices of each triangle, for the shading of a hit, and the acceleration structures.
-static const char *corners(Compute *g,TraceBuffers *b,const World *w,const Layout *p,DrawPacket *draws) {
+static const char *corners(Compute *g,TraceBuffers *b,const World *w,const Layout *p,DrawPacket *draws,Batch *batch) {
   const Bank *bank=w->bank;
   size_t meshes=bank->ns/4;
-  if (b->bank_version!=bank->version || b->nodes.view || !b->nodes.capacity) {
+  if (b->bank_version!=bank->version || b->nodes.view || !b->nodes.capacity || p->words*4>b->indices.capacity) {
     b->bank_version=0;
     uint32_t *roots=realloc(b->roots,meshes*4);
     if (!roots) return "cannot allocate mesh roots";
@@ -273,8 +315,15 @@ static const char *corners(Compute *g,TraceBuffers *b,const World *w,const Layou
     pt_write(g,&b->indices,0,words,n*4);
     free(words);
     pt_write(g,&b->vertices,0,bank->vertices,bank->packed_nv*4);
+    b->index_count=aligned(n);
     b->bank_version=bank->version;
   }
+  size_t behind=p->words-b->index_count;
+  uint32_t *words=behind ? calloc(behind,4) : NULL;
+  if (behind && !words) return "cannot pack Scene3D lights";
+  size_t used=tail(words,b->index_count,w,p,batch);
+  if (used) pt_write(g,&b->indices,b->index_count*4,words,aligned(used)*4);
+  free(words);
   for (unsigned j=0;j<w->count;j++) draws[j].mesh=b->roots[w->objects[j].mesh];
   return pt_rays_build(g,b,w);
 }
@@ -283,7 +332,7 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   // The same bank is laid out in another way for each of the two.
   if (b->laid_for_rays!=p->rays) b->bank_version=0;
   b->laid_for_rays=p->rays;
-  if (p->rays) return corners(g,b,w,p,draws);
+  if (p->rays) return corners(g,b,w,p,draws,batch);
   const Bank *bank=w->bank;
   size_t meshes=bank->ns/4;
   size_t nodes=(p->nodes ? p->nodes : 1)*sizeof(Node),words=p->words*4,vertices=p->vertices*32;
@@ -366,6 +415,7 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   } else {
     batch->top=UINT32_MAX;
   }
+  s.nw+=tail(s.words+s.nw,s.offset+s.nw,w,p,batch);
   if (s.nn) pt_write(g,&b->nodes,s.base*sizeof(Node),s.nodes,s.nn*sizeof(Node));
   free(s.nodes);
   if (s.nw) pt_write(g,&b->indices,s.offset*4,s.words,aligned(s.nw)*4);
@@ -602,7 +652,8 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
   batch->contact_loss=w->contact_loss;
   batch->fog_sun_inscatter=w->fog_sun_inscatter;
   batch->fog_anisotropy=w->fog_anisotropy;
-  batch->fog_pad=0.f;
+  batch->ext_base=0;
+  batch->light_tree=0;
   batch->fog0=w->fog0;
   batch->fog1=w->fog1;
   batch->lights=w->light_count;

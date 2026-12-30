@@ -7,13 +7,13 @@ struct Batch {
     lattice:vec4f, probes:vec4f, history:vec4f, bank:vec4f, box:vec4f, extent:vec4f,
     size:vec2u, top:u32, lights:u32,
     origin:u32, rows:u32, first:u32, end:u32,
-    skyOffset:u32, skySize:vec2u,
+    skyOffset:u32, lightTree:u32, skySize:vec2u,
     mode:u32, envP:f32, backdrop:u32, diBase:u32,
     diOrigin:u32, diRows:u32, diFields:u32, cells:u32, iteration:u32, panes:u32,
     stellar:u32, draws:u32, orbit:u32, count:u32,
     coal:u32, clusters:u32, domain:vec4f, mapPitch:f32, pilots:u32,
     mists:u32, contactRange:f32, contactLoss:f32,
-    fogSunInscatter:f32, fogAnisotropy:f32, fogPad:f32,
+    fogSunInscatter:f32, fogAnisotropy:f32, extBase:u32,
     fog0:vec4f, fog1:vec4f,
 }
 struct Object {

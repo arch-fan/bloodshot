@@ -7,6 +7,7 @@
 #include "rays.h"
 #include "tile_policy.h"
 #include "denoise.h"
+#include "shafts.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #ifdef _WIN32
@@ -65,6 +66,8 @@ static const char kernels[]={
 ,
 #embed "aperture.wgsl.inc"
 ,
+#embed "light_tree.wgsl.inc"
+,
 #embed "light.wgsl.inc"
 ,
 #embed "thermal.wgsl.inc"
@@ -79,9 +82,9 @@ static const char kernels[]={
 ,0};
 
 enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
-       PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768, Paged=65536,
-           FireOn=131072, MediaOn=262144, RaysOn=524288, StepsOn=1048576,
-           GuidesOn=2097152, Cache=12 };
+       PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768,
+       TriOn=65536, SpecAaOn=131072, Paged=262144, FireOn=524288, MediaOn=1048576,
+       RaysOn=2097152, StepsOn=4194304, GuidesOn=8388608, Cache=12 };
 typedef struct {
   uint64_t used;
   unsigned key;
@@ -93,6 +96,7 @@ typedef struct {
   Kernels cache[Cache];
   Storage tables;
   PtDenoise denoise;
+  PtShafts shafts;
 } SharedCache;
 static pthread_once_t cache_once=PTHREAD_ONCE_INIT;
 static pthread_key_t cache_key;
@@ -106,6 +110,7 @@ static void cache_clear(SharedCache *sc) {
   }
   bs_release(&sc->tables);
   pt_denoise_clear(&sc->denoise);
+  pt_shafts_clear(&sc->shafts);
   sc->device=NULL;
   sc->stamp=0;
 }
@@ -130,6 +135,49 @@ static SharedCache *cache_get(WGPUDevice device) {
   if (sc->device!=device) { cache_clear(sc); sc->device=device; }
   return sc;
 }
+#ifndef _WIN32
+typedef struct BufNode {
+  Scene *scene;
+  TraceBuffers *buf;
+  struct BufNode *next;
+} BufNode;
+static _Thread_local BufNode *tls_bufs;
+static void table_clear(Table *t) {
+  bs_release(&t->buffer);
+  if (t->view) wgpuTextureViewRelease(t->view);
+  if (t->texture) wgpuTextureRelease(t->texture);
+  *t=(Table){0};
+}
+static void trace_buffers_clear(TraceBuffers *b) {
+  if (!b) return;
+  if (b->volume.sampler) wgpuSamplerRelease(b->volume.sampler);
+  if (b->volume.view) wgpuTextureViewRelease(b->volume.view);
+  if (b->volume.texture) wgpuTextureRelease(b->volume.texture);
+  bs_release(&b->batch); bs_release(&b->objects);
+  bs_release(&b->result); bs_release(&b->read); bs_release(&b->aux);
+  table_clear(&b->nodes); table_clear(&b->indices);
+  table_clear(&b->vertices); table_clear(&b->atlas);
+  free(b->roots);
+  *b=(TraceBuffers){0};
+}
+static void dispatch_release_tls(void) {
+  while (tls_bufs) {
+    BufNode *n=tls_bufs;
+    tls_bufs=n->next;
+    trace_buffers_clear(n->buf);
+    if (n->scene && n->scene->device==n->buf) n->scene->device=NULL;
+    free(n->buf);
+    free(n);
+  }
+  if (cache_key_ok) {
+    SharedCache *sc=pthread_getspecific(cache_key);
+    if (sc) {
+      pthread_setspecific(cache_key,NULL);
+      cache_drop(sc);
+    }
+  }
+}
+#endif
 
 // Monotonic wall clock used solely to size the next GPU submission under the
 // OS watchdog. Never feeds sample indices, RNG, or pixel values.
@@ -154,8 +202,11 @@ static unsigned capability(const Exposure *e) {
   if (w->mists || w->contact_range || w->fog0.x>0.f) key|=LocalOn;
   if (c[BS_CAM_AIR_SIGMA_S] || c[BS_CAM_AIR_SIGMA_A]) key|=AirOn;
   for (unsigned j=0;j<w->count;j++) {
-    const Material *m=&w->objects[j].m;
-    if (w->bank->meshes[w->objects[j].mesh].span.count&PaintBit) key|=PaintOn;
+    const Object *o=&w->objects[j];
+    const Material *m=&o->m;
+    const BsMatExt *me=o->ext;
+    bool painted=((o->canopy ? o->canopy : &w->bank->meshes[o->mesh])->span.count&PaintBit)!=0u;
+    if (painted) key|=PaintOn;
     if (m->finish.w==BS_DRAW_FOG) continue;
     if (m->finish.w==BS_DRAW_PLUME) { key|=FireOn; continue; }
     if (m->finish.w==BS_DRAW_STAR) key|=StarOn;
@@ -175,13 +226,19 @@ static unsigned capability(const Exposure *e) {
     if (!m->finish.w && m->cone.w==6) key|=FiberOn;
     if (!m->finish.w && m->fuzz.w>0) key|=FuzzOn;
     if (!m->finish.w && m->aux_maps.z>0 && m->aux_maps.w>0) key|=PomOn;
-    if (!m->finish.w && (m->film.w!=1 || m->emit.w || m->base.w>0 || m->pbr.z!=0)) key|=GlossOn;
+    if (!m->finish.w && ((m->film.w!=1.f && m->surface.z>0.f) || m->emit.w ||
+                         m->pbr.x!=0.f || m->pbr.z!=0.f || painted || (me && me->present_bits))) key|=GlossOn;
+    if (!m->finish.w && me) {
+      if ((me->weather_flags&BS_WEATHER_TRIPLANAR) && me->triplanar_scale>0.f) key|=TriOn;
+      if (me->specular_aa>0.f) key|=SpecAaOn;
+    }
     if (m->medium.w>1) key|=GlassOn;
     if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
         m->y.w || m->scatter.w ||
         (m->finish.w==BS_DRAW_INSTANCE && (m->aux_maps.x || m->aux_maps.y || m->aux_maps.z)) ||
         (m->finish.w==BS_DRAW_REGOLITH && m->lamp.y)) key|=MapsOn;
   }
+  if (!(key&MapsOn)) key&=~(TriOn|SpecAaOn);
   if (e->control&Generic) key|=Paged-1;
   if (e->media) key|=MediaOn;
   if (e->guides) key|=GuidesOn;
@@ -189,6 +246,19 @@ static unsigned capability(const Exposure *e) {
 }
 // A bounded LRU of entry points. A generic spatial PSO may include grid
 // and DI code but must never issue or compile these passes on an empty grid.
+static const char *const wgsl_flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
+    "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa"};
+// The first lines of a shader of the scene: what `key` turns on. Ray queries have to be asked for before anything else.
+static int opening(char *source,size_t room,unsigned key) {
+  int n=snprintf(source,room,"%sconst steps=%d.;const hasGuides=%s;\n",key&RaysOn ? "enable wgpu_ray_query;\n" : "",key&StepsOn ? ShutterSteps : 0,
+                 key&GuidesOn ? "true" : "false");
+  for (unsigned i=0;i<sizeof wgsl_flags/sizeof wgsl_flags[0];i++) {
+    int written=snprintf(source+n,room-(size_t)n,"const has%s=%s;\n",wgsl_flags[i],key&(1u<<i) ? "true" : "false");
+    if (written<0 || (size_t)(n+written)>=room) return -1;
+    n+=written;
+  }
+  return n;
+}
 static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool bake) {
   Kernels *p=sc->cache;
   for (unsigned i=0;i<Cache;i++) {
@@ -204,8 +274,6 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
   }
   p->used=++sc->stamp;
   if (!p->path || (seed && !p->seed) || (bake && !p->bake)) {
-    static const char *const flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
-        "Skin","Fiber","Fuzz","Pom"};
     const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
     const char *header=key&Paged ? pages : tables;
@@ -216,13 +284,8 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
     double at0=now_ms();
     char *source=malloc(512+tlen+mlen+hlen+bodies+1);
     if (!source) return NULL;
-    int n=sprintf(source,"%sconst steps=%d.;const hasGuides=%s;\n",key&RaysOn ? "enable wgpu_ray_query;\n" : "",key&StepsOn ? ShutterSteps : 0,
-                  key&GuidesOn ? "true" : "false");
-    for (unsigned i=0;i<sizeof flags/sizeof flags[0];i++) {
-      int written=snprintf(source+n,512-n,"const has%s=%s;\n",flags[i],key&(1u<<i) ? "true" : "false");
-      if (written<0 || n+written>=512) { free(source); return NULL; }
-      n+=written;
-    }
+    int n=opening(source,512,key);
+    if (n<0) { free(source); return NULL; }
     size_t pos=(size_t)n;
     memcpy(source+pos,thermal,tlen);
     pos+=tlen;
@@ -339,6 +402,9 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   unsigned denoise_passes=(unsigned)c[BS_CAM_DENOISE_PASSES];
   // The guides that a film asks for are not those that the filter wants: see pt_render.
   bool gpu_denoise=split && !e->guides && pt_denoise_eligible(e,count,&limits,have_limits);
+  unsigned shaft_lamps=pt_shafts_active_lamps(w);
+  bool gpu_shafts=shaft_lamps>0u && pt_shafts_eligible(e,&limits,have_limits,layout->paged);
+  bool shafts_in_place=gpu_shafts && gpu_denoise && !media;
   const char *aov_dir=getenv("BLOODSHOT_AOV_DIR");
   bool has_aov=aov_dir && aov_dir[0]!='\0';
   // Keep raw strip readback only when AOVs, PassReveal3D, media, or CPU
@@ -347,12 +413,19 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   bool defer_out=gpu_denoise && has_aov;
   size_t n=(size_t)max_rows*e->width*planes*sizeof(Pixel);
   size_t frame_bytes=(size_t)e->width*e->height*sizeof(V4);
-  size_t read_bytes=need_host_raw ? (gpu_denoise && frame_bytes>n ? frame_bytes : n) : frame_bytes;
+  size_t read_bytes=need_host_raw ? ((gpu_denoise || gpu_shafts) && frame_bytes>n ? frame_bytes : n) : frame_bytes;
   if (!bs_reserve(g,&b->result,n,WGPUBufferUsage_Storage|WGPUBufferUsage_CopySrc|WGPUBufferUsage_CopyDst) ||
       !bs_reserve(g,&b->read,read_bytes,WGPUBufferUsage_MapRead|WGPUBufferUsage_CopyDst))
     return "cannot allocate wgpu path pixels";
   if (gpu_denoise) {
     err=pt_denoise_prepare(g,&sc->denoise,e,denoise_passes,ubo_align,defer_out);
+    if (err) return err;
+  }
+  PtShaftsPipe *shaft_pipe=NULL;
+  if (gpu_shafts) {
+    unsigned skey=(key&(MapsOn|GlassOn|PaneOn|LocalOn|Paged|RaysOn|StepsOn))|AirOn;
+    err=pt_shafts_prepare(g,&sc->shafts,e,shafts_in_place,skey,opening,layout->paged ? pages : tables,
+                          (const char *const[]){film,hit,layout->rays ? rays : rope,kernels},4,&shaft_pipe);
     if (err) return err;
   }
   size_t batch_stride=pt_batch_stride(sizeof(Batch),ubo_align);
@@ -529,12 +602,25 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
     }
     if (!err) {
       V4 *dst=defer_out ? sc->denoise.deferred : e->output;
-      err=pt_denoise_run(g,&sc->denoise,b->read,e,denoise_passes,ubo_align,dst);
-      if (!err) {
+      err=pt_denoise_run(g,&sc->denoise,b->read,e,denoise_passes,ubo_align,shafts_in_place ? NULL : dst);
+      if (!err && !shafts_in_place) {
         readback_bytes+=frame_bytes;
         if (defer_out) e->denoised_out=dst;
         else e->denoised=true;
       }
+    }
+  }
+  if (!err && gpu_shafts) {
+    Storage target=shafts_in_place ? sc->denoise.diff[denoise_passes&1u] : sc->shafts.out;
+    V4 *sdst=shafts_in_place ? (defer_out ? sc->denoise.deferred : e->output) : sc->shafts.deferred;
+    err=pt_shafts_run(g,&sc->shafts,shaft_pipe,b,&packet,e,layout,shaft_lamps,target,shafts_in_place,sdst);
+    if (!err) {
+      readback_bytes+=frame_bytes;
+      if (shafts_in_place) {
+        if (defer_out) e->denoised_out=sdst;
+        else e->denoised=true;
+        e->shafts_done=true;
+      } else e->shafts_out=sdst;
     }
   }
   if (!err && split && e->glossy && !e->denoised) e->has_glossy=true;
@@ -542,15 +628,16 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
     fprintf(stderr,"trace: pack %.1f ms, batches %.1f ms\n",at_ready-at_pack,now_ms()-at_ready);
     size_t table=b->nodes.capacity+b->indices.capacity+b->vertices.capacity+b->atlas.capacity;
     size_t allocated=sc->tables.size+b->batch.size+b->objects.size+b->result.size+b->read.size+b->aux.size+
-                     pt_denoise_bytes(&sc->denoise);
+                     pt_denoise_bytes(&sc->denoise)+pt_shafts_bytes(&sc->shafts);
     const Volume *v=&b->volume;
     size_t volume=8ull*v->width*v->height*v->depth;
     const char *dn_mode=gpu_denoise ? "gpu" : (split ? "cpu" : "off");
+    const char *sh_mode=gpu_shafts ? "gpu" : (shaft_lamps ? "cpu" : "off");
     fprintf(stderr,"trace: wgpu %ux%u, %u spp, %u strips, %u batches (rows %u..%u, spp %u..%u, peak %.1f ms), "
-            "variant=%u, DI=%u grids=%u, denoise=%s, readback=%zu B, buffers=%zu B, pages=%zu B, volume=%zu B, "
+            "variant=%u, DI=%u grids=%u, denoise=%s, readback=%zu B, shafts=%s, buffers=%zu B, pages=%zu B, volume=%zu B, "
             "geometry write=%zu B, atlas write=%zu B\n",
             e->width,e->height,count,strips,batches,seen_min_rows,seen_max_rows,seen_min_spp,seen_max_spp,peak_ms,
-            key,packet.di_fields,passes,dn_mode,readback_bytes,allocated+(layout->paged ? 0 : table),
+            key,packet.di_fields,passes,dn_mode,readback_bytes,sh_mode,allocated+(layout->paged ? 0 : table),
             layout->paged ? table : 0,volume,
             b->vertices.written+b->nodes.written+b->indices.written,b->atlas.written);
   }
@@ -577,6 +664,8 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
   *active=false;
   e->denoised=false;
   e->denoised_out=NULL;
+  e->shafts_done=false;
+  e->shafts_out=NULL;
   if (mode && !strcmp(mode,"cpu")) return NULL;
   bool force=mode && !strcmp(mode,"wgpu");
   bool vulkan=mode && !strcmp(mode,"vulkan");
@@ -606,12 +695,25 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
     }
     if (!g->device) return g->error;
   }
+#ifndef _WIN32
+  bs_compute_on_release(dispatch_release_tls);
+#endif
   unsigned key=capability(e);
-  if (!s->device) s->device=calloc(1,sizeof(TraceBuffers));
   if (layout.rays) key|=pt_rays_move(e->world) ? RaysOn|StepsOn : RaysOn;
+  if (!s->device) {
+    s->device=calloc(1,sizeof(TraceBuffers));
+#ifndef _WIN32
+    if (s->device) {
+      BufNode *node=malloc(sizeof *node);
+      if (node) { *node=(BufNode){.scene=s,.buf=s->device,.next=tls_bufs}; tls_bufs=node; }
+    }
+#endif
+  }
   if (layout.paged) key|=Paged;
   err=s->device ? trace(g,s->device,key,e,&layout,s->reveal.mode!=0u) : "cannot allocate wgpu path state";
   if (err && !force) {
+    e->denoised=false; e->denoised_out=NULL;
+    e->shafts_done=false; e->shafts_out=NULL;
     note_cpu_fallback(err,g->error);
     return NULL;
   }
