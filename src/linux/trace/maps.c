@@ -42,9 +42,40 @@ static void dispose(Maps *m) {
   free(m->dome.cdf);
   free(m);
 }
+static size_t record_words(const Maps *m,unsigned i) {
+  const uint32_t *end=i+1<m->used ? m->images[i+1].record : m->bytes+m->n;
+  return (size_t)(end-m->images[i].record);
+}
+// A bank with the same pictures in the same places stays where it is: of one that
+// changed, as the page of a screen that plays, only its own words are copied, and its
+// mips go. False, with nothing touched, if it is another bank, or if a volume changed:
+// it has bounds of its own.
+static bool refresh(Maps *m,const uint32_t *p) {
+  for (unsigned i=0;i<m->used;i++) {
+    const uint32_t *own=m->images[i].record,*next=p+(own-m->bytes);
+    if (own[0]!=next[0] || own[1]!=next[1]) return false;
+    if ((own[0]&BS_MAP_VOL3D_BIT) && memcmp(own,next,4*record_words(m,i))) return false;
+  }
+  bool changed=false;
+  for (unsigned i=0;i<m->used;i++) {
+    Image *image=m->images+i;
+    size_t at=(size_t)(image->record-m->bytes),size=4*record_words(m,i);
+    if (!memcmp(m->bytes+at,p+at,size)) continue;
+    memcpy(m->bytes+at,p+at,size);
+    for (int k=0;k<2;k++) drop(&image->role[k]);
+    if (m->dome.source==(int)(i+1)) {
+      free(m->dome.pixels);
+      free(m->dome.cdf);
+      m->dome=(Dome){0};
+    }
+    changed=true;
+  }
+  m->version+=changed;
+  return true;
+}
 const char *pt_maps(Maps **slot,const uint32_t *p,uint32_t n) {
   Maps *old=*slot;
-  if (old && n==old->n && (!n || !memcmp(p,old->bytes,4ull*n))) {
+  if (old && n==old->n && refresh(old,p)) {
     for (unsigned i=0;i<old->used;i++)
       old->images[i].wanted=old->images[i].prior=0;
     return NULL;
