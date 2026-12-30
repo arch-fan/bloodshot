@@ -120,7 +120,8 @@ blood run tools/linux_proof.blood
   structures, as in [`scripts/wgpu-ray-query`](../scripts/wgpu-ray-query/README.md).
   Scenes where something other than the camera moves during the shutter keep the
   software BVH unless `BLOODSHOT_SHUTTER_STEPS=8` is set. `BLOODSHOT_RAY_QUERY=0`
-  turns ray queries off.
+  turns ray queries off. When two faces lie at exactly the same depth, the card
+  may return either one, while the software BVH returns the first one.
 * `BLOODSHOT_CHECKS=1` compiles the shaders of the engine with the bounds checks
   of wgpu, to look for a fault. The stamps of a film always have them.
 * `project preview` serves BGRA, PNG and JPEG over JSONL, and with
