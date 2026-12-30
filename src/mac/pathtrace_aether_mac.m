@@ -20,7 +20,7 @@ enum { MgLevels = 7 };
 
 typedef struct {
     simd_uint4 dim, coarse;
-    simd_float4 meta;
+    simd_float4 meta, lim;
 } MgLevel;
 static_assert(sizeof(BsAetherUni) == 1392 && alignof(BsAetherUni) == 16 &&
               offsetof(BsAetherUni, mode) == 0 && offsetof(BsAetherUni, albedo) == 16 &&
@@ -31,9 +31,9 @@ static_assert(sizeof(BsAetherUni) == 1392 && alignof(BsAetherUni) == 16 &&
               offsetof(BsAetherUni, pt1Flux) == 160 && offsetof(BsAetherUni, micro) == 176 &&
               offsetof(BsAetherUni, excl) == 192 && offsetof(BsAetherUni, ext) == 1216,
               "BsAetherUni must match MSL AetherUni");
-static_assert(sizeof(MgLevel) == 48 && alignof(MgLevel) == 16 &&
+static_assert(sizeof(MgLevel) == 64 && alignof(MgLevel) == 16 &&
               offsetof(MgLevel, dim) == 0 && offsetof(MgLevel, coarse) == 16 &&
-              offsetof(MgLevel, meta) == 32,
+              offsetof(MgLevel, meta) == 32 && offsetof(MgLevel, lim) == 48,
               "MgLevel must match MSL MgLevel");
 
 // Shared pipelines and single-solve scratch (plumes integrate sequentially).
@@ -79,6 +79,7 @@ typedef struct {
     size_t l1;
     id<MTLBuffer> b2, b3;
     BsAccel walls;
+    const BsPlumeShadow *shadow;
     id<MTLTexture> __unsafe_unretained const *texs;
     NSUInteger ntex;
     NSArray<id<MTLTexture>> *texList;
@@ -148,6 +149,7 @@ void bs_aether_forget(void) {
     ae_coupled_forget();
     bs_tex3_pool_clear(&g_aePool);
     bs_aether_r5_forget();
+    bs_plume_shadow_forget();
 }
 
 static bool ae_tex(id<MTLTexture> __strong *out, NSUInteger w, NSUInteger h, NSUInteger d,
@@ -201,7 +203,9 @@ static void ae_enc_dispatch(id<MTLComputeCommandEncoder> ce, const BsAeDispatchS
 static bool ae_dispatch(id<MTLCommandBuffer> cb, const BsAeDispatchSpec *sp, char *err, size_t cap) {
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "AetherVol", err, cap);
     if (!ce) return false;
-    if (sp->walls) {
+    if (sp->shadow) {
+        bs_plume_shadow_bind(cb, ce, sp->shadow, sp->b3);
+    } else if (sp->walls) {
         bs_trace_accel_wait(cb, ce);
         [ce setAccelerationStructure:sp->walls atBufferIndex:4];
         [ce useResource:sp->walls usage:MTLResourceUsageRead];
@@ -404,7 +408,8 @@ static bool ae_step_once(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp,
     MgLevel ml = {
         simd_make_uint4((uint32_t)w, (uint32_t)h, (uint32_t)d, (uint32_t)step),
         simd_make_uint4(0, 0, 0, 0),
-        simd_make_float4(open ? 1.0f : 0.0f, 6.0f / 7.0f, (flags & BsPlumeSteamOnly) ? 1.0f : 0.0f, 0.0f)
+        simd_make_float4(open ? 1.0f : 0.0f, 6.0f / 7.0f, (flags & BsPlumeSteamOnly) ? 1.0f : 0.0f, 0.0f),
+        simd_make_float4((float)w, (float)h, (float)d, 0.0f)
     };
     BsAetherSlot *sl = ae_slot();
     uint32_t tk = (uint32_t)step % 24u;

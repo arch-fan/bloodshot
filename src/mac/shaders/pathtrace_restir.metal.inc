@@ -45,10 +45,13 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
         float pick=(u.z-cam.env.w)/rest;
         uint j=0;
         float p_sel=0;
+        uint lightCount=uint(cam.limits.y);
         if (use_light_tree(bank)) {
             if (!light_tree_sample(bank,objects,pos,light_tree_normal(m),pick,j,p_sel)) return dark;
+        } else if (has_small_light_pick && lightCount>1u && lightCount<=kSmallLightPickMax) {
+            if (!small_light_sample(objects,lightCount,pos,light_tree_normal(m),pick,j,p_sel)) return dark;
         } else {
-            uint lo=0, hi=uint(cam.limits.y)-1;
+            uint lo=0, hi=lightCount-1;
             while (lo<hi) {
                 uint mid=(lo+hi)>>1;
                 if (pick>=objects[mid].nz.w) lo=mid+1;
@@ -115,7 +118,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             l=delta/dist;
             if (!receives(m,l)) return dark;
             flux=emitted(lamp,point,-l,bank,m.footprint/dist);
-            pl=use_light_tree(bank) ? light_pdf_with_pmf(lamp,point,l,d2,p_sel) : light_pdf(lamp,point,l,d2);
+            pl=light_pdf_with_pmf(lamp,point,l,d2,p_sel);
             specularScale=lamp_specular_scale(lamp);
             ignore=lamp_ignore(lamp);
             if (lamp_is_hidden_field(lamp)) last=true; // no competing aperture
@@ -234,7 +237,7 @@ VirtualGuide virtual_guide(Pinhole scene,device const Object *objects,
             d=reflect(d,n);
             mask=reflected_visibility(o);
         }
-        p=ray_origin(p,dot(n,d)<0 ? -s.geometric : s.geometric);
+        p=ray_origin_err(p,dot(n,d)<0 ? -s.geometric : s.geometric,s.err);
         auto hit=guide_hit(scene,objects,p,d,true,mask);
         if (hit.type==intersection_type::none) {
             // At infinity only rotation matters. Reserve a distinct key and
@@ -288,9 +291,13 @@ bool gradient_visible(Pinhole scene,float3 p,float3 l,float dist,int star) {
     PinholeQuery query;
     query.assume_geometry_type(geometry_type::triangle);
     query.accept_any_intersection(!has_alpha && star<0);
-    auto hit=visible_hit(query,ray(p,l,0.f,star<0 ? before_light(dist) : INFINITY),scene,2u,.5f);
-    return star<0 ? hit.type==intersection_type::none :
-           hit.type!=intersection_type::none && hit.instance_id==uint(star);
+    auto hit=visible_hit(query,ray(p,l,0.f,star<0 ? before_light(dist) : INFINITY),scene,2u,.5f,star<0);
+    if (star<0) return !confirm_any_hit(query,ray(p,l,0.f,before_light(dist)),scene,2u,.5f,hit);
+    if (hit.type==intersection_type::triangle &&
+        tri_hit_behind(scene.objects[hit.instance_id],scene.coverage.vertices,
+                       scene.coverage.indices,hit.primitive_id,p,l,.5f))
+        hit=forward_visible_hit(query,ray(p,l,0.f,INFINITY),scene,2u,.5f);
+    return hit.type!=intersection_type::none && hit.instance_id==uint(star);
 }
 float direct_gradient(Pinhole scene,device const Object *objects,
                       device const MapBank &bank,constant Camera &cam,Dome env,device const float *cdf,
@@ -404,7 +411,7 @@ kernel void seed_di(PinholeTree tree [[buffer(0)]],device const Vertex *vertices
     Lobes m=finish(surf,o,-d,bank);
     float3 rawPos=hit.type==intersection_type::triangle ? triangle_hit_pos(o,mesh,tri,bc,.5f) : lens.eye+d*hit.distance;
     if (cam.grid.w>0 && m.ps>0) m.ps=mix(m.ps,1-m.pc,probe_weight(cam,rawPos,surf.frame.n));
-    float3 pos=is_fiber(m) ? rawPos : ray_origin(rawPos,surf.geometric);
+    float3 pos=is_fiber(m) ? rawPos : ray_origin_err(rawPos,surf.geometric,surf.err);
     uint probeKey=hash32(o.label.x^o.label.y);
     uint current=hash32(frame^probeKey), previous=hash32((frame-1u)^probeKey);
     if (predict) reference.write(float4(direct_gradient(scene,objects,bank,cam,env,cdf,pos,-d,m,current)),cell);

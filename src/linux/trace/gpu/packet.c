@@ -87,6 +87,12 @@ static uint32_t table_max_rows(void) {
   if (rows>2u*(uint32_t)MaxPages) rows=2u*(uint32_t)MaxPages;
   return rows;
 }
+static uint64_t table_storage_limit(void) {
+  uint64_t bytes=bs_compute_max_storage_bytes();
+  if (bytes>BS_STORAGE_MAX) bytes=BS_STORAGE_MAX;
+  bytes&=~255ull;
+  return bytes>BS_STORAGE_LIMIT ? bytes : BS_STORAGE_LIMIT;
+}
 static const char *table_overflow(const char *name,uint64_t texels,uint32_t max_rows) {
   uint64_t limit_texels=(uint64_t)PageWidth*max_rows;
   snprintf(layout_err,sizeof layout_err,
@@ -178,7 +184,8 @@ const char *pt_layout(const Exposure *e,Layout *p) {
     p->vertices=sat_add_sz(p->vertices,2ull*(m->span.count&CountMask));
   }
   p->nodes=sat_add_sz(p->nodes,w->tree.used);
-  p->words=aligned(sat_add_sz(p->words,(uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2));
+  uint64_t tlas_words=w->tree.used ? (uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2 : 0ull;
+  p->words=aligned(sat_add_sz(p->words,tlas_words));
   }
   const Maps *m=w->maps;
   p->sky=sat_add_sz(0,2ull*m->used);
@@ -206,17 +213,21 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   };
   uint64_t base_limit=(uint64_t)PageWidth*(uint64_t)MaxPages;
   uint64_t budget=2ull*base_limit;
-  uint32_t max_rows=(uint32_t)MaxPages;
-  for (unsigned k=0;k<4;k++) {
-    if (tables[k].texels>base_limit) { max_rows=table_max_rows(); break; }
-  }
-  uint64_t limit=(uint64_t)PageWidth*max_rows;
-  for (unsigned k=0;k<4;k++)
-    if (tables[k].texels>limit)
-      return table_overflow(tables[k].name,tables[k].texels,max_rows);
-  if (n+i+v+t>budget) return budget_overflow(n,i,v,t,budget);
-  uint64_t storage_limit=bs_storage_limit(bs_compute())/16;
+  uint64_t storage_limit=BS_STORAGE_LIMIT/16;
+  if (n>storage_limit || i>storage_limit || v>storage_limit || t>storage_limit)
+    storage_limit=table_storage_limit()/16;
   p->paged=n>storage_limit || i>storage_limit || v>storage_limit || t>storage_limit;
+  if (p->paged) {
+    uint32_t max_rows=(uint32_t)MaxPages;
+    for (unsigned k=0;k<4;k++) {
+      if (tables[k].texels>base_limit) { max_rows=table_max_rows(); break; }
+    }
+    uint64_t limit=(uint64_t)PageWidth*max_rows;
+    for (unsigned k=0;k<4;k++)
+      if (tables[k].texels>limit)
+        return table_overflow(tables[k].name,tables[k].texels,max_rows);
+  }
+  if (n+i+v+t>budget) return budget_overflow(n,i,v,t,budget);
   // A wide strip can spend more space on halos than on the image. Find
   // an admissible number of rows before committing to a device exposure.
   p->rows=262144/e->width;
@@ -231,8 +242,7 @@ const char *pt_layout(const Exposure *e,Layout *p) {
 // For a small final mesh (<= 512 triangles), leave enough room for a sampled
 // pose's SAH to split differently on every tap without reallocating. Larger
 // final meshes grow via the capacity check in hierarchy().
-static size_t with_slack(size_t size,size_t extra,bool paged,uint32_t max_rows) {
-  size_t limit=paged ? (size_t)PageWidth*max_rows*16 : bs_storage_limit(bs_compute());
+static size_t with_slack(size_t size,size_t extra,size_t limit) {
   if (size>=limit) return size;
   return extra<=limit-size ? size+extra : limit;
 }
@@ -276,7 +286,7 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   if (p->rays) return corners(g,b,w,p,draws);
   const Bank *bank=w->bank;
   size_t meshes=bank->ns/4;
-  size_t nodes=p->nodes*sizeof(Node),words=p->words*4,vertices=p->vertices*32;
+  size_t nodes=(p->nodes ? p->nodes : 1)*sizeof(Node),words=p->words*4,vertices=p->vertices*32;
   // Three residency states: exact bank, identical prefix (including
   // indices and mesh ranges) with new pose, or full replacement. The
   // prefix stamp is the version at its last change. The device may have
@@ -294,9 +304,9 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     size_t n=last->span.length/3;
     if (n && n<=512 && meshes>1) {
       size_t extra=2*n-1-last->tree.used;
-      uint32_t max_rows=p->paged ? table_max_rows() : (uint32_t)MaxPages;
-      nodes=with_slack(nodes,extra*sizeof(Node),p->paged,max_rows);
-      words=with_slack(words,aligned(extra/2)*4,p->paged,max_rows);
+      size_t limit=p->paged ? (size_t)PageWidth*table_max_rows()*16 : (size_t)table_storage_limit();
+      nodes=with_slack(nodes,extra*sizeof(Node),limit);
+      words=with_slack(words,aligned(extra/2)*4,limit);
     }
     if (!pt_reserve(g,&b->nodes,p->paged,nodes) || !pt_reserve(g,&b->indices,p->paged,words) ||
         !pt_reserve(g,&b->vertices,p->paged,vertices)) return "cannot reserve Scene3D geometry";
@@ -307,9 +317,10 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     s.base=b->roots[first];
     s.offset=b->pose_word;
   }
-  s.nodes=malloc((p->nodes-s.base)*sizeof(Node));
-  s.words=calloc(p->words-s.offset,4);
-  if (!s.nodes || !s.words) {
+  size_t need_nodes=p->nodes-s.base,need_words=p->words-s.offset;
+  s.nodes=need_nodes ? malloc(need_nodes*sizeof(Node)) : NULL;
+  s.words=need_words ? calloc(need_words,4) : NULL;
+  if ((need_nodes && !s.nodes) || (need_words && !s.words)) {
     free(s.nodes);
     free(s.words);
     return "cannot pack Scene3D hierarchy";
@@ -349,11 +360,15 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     pt_write(g,&b->vertices,next*32,mesh->posed,count*32);
     next+=count;
   }
-  batch->top=s.base+s.nn;
-  append(&s,&w->tree,bank,NULL);
-  pt_write(g,&b->nodes,s.base*sizeof(Node),s.nodes,s.nn*sizeof(Node));
+  if (w->tree.used) {
+    batch->top=s.base+s.nn;
+    append(&s,&w->tree,bank,NULL);
+  } else {
+    batch->top=UINT32_MAX;
+  }
+  if (s.nn) pt_write(g,&b->nodes,s.base*sizeof(Node),s.nodes,s.nn*sizeof(Node));
   free(s.nodes);
-  pt_write(g,&b->indices,s.offset*4,s.words,aligned(s.nw)*4);
+  if (s.nw) pt_write(g,&b->indices,s.offset*4,s.words,aligned(s.nw)*4);
   free(s.words);
   b->bank_version=bank->version;
   return NULL;

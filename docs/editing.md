@@ -40,19 +40,21 @@ This tool can build without `bloodshot sync` or a GPU. On macOS it uses Apple's
 built-in frameworks (AVFoundation, CoreMedia, CoreVideo, CoreGraphics, CoreText
 and ImageIO) for decoding, RGB conversion, PNG encoding and captions in one
 process, with no FFmpeg, ImageMagick or Homebrew packages required. On Linux it
-links FFmpeg 8+ (including libavfilter) and ImageMagick; for byte-exact Linux
-pixel comparisons, use the same FFmpeg version on both sides, because the `scale`
+links FFmpeg 8+ (including libavfilter) and FreeType; for byte-exact Linux
+picture comparisons, use the same FFmpeg version on both sides, because the `scale`
 filter changed how it places chroma samples in 9.1.
 
-The Linux x86-64 build expects FFmpeg 8+ development libraries in the system
-paths or under `/usr/local`, and Debian's `libmagickwand-6.q16-dev`. Windows
+The Linux build expects FFmpeg 8+ development libraries in the system
+paths or under `/usr/local`, and FreeType development headers (for example
+`libfreetype-dev` on Debian/Ubuntu; no ImageMagick required). Windows
 users can use `review`. The standalone binary uses
 `assets/fonts/ibm-plex-mono-400.ttf` from the working directory for sheets; set
 `BLOODSHOT_FRAMES_FONT` to the font's full path when running it elsewhere. Run
 `blood run tools.frames_parity.main` with FFmpeg (including libx264) and ffprobe
-to compare test movies with `review` (byte-exact on Linux; bounded MAE and AAC
-peak tolerances on macOS for VideoToolbox chroma upsampling, AudioToolbox AAC
-rounding and CoreText caption rasterization).
+to compare test movies with `review` (byte-exact pictures and AAC peaks on Linux,
+bounded MAE and AAC peak tolerances on macOS for VideoToolbox chroma upsampling
+and AudioToolbox AAC rounding, and bounded caption-bar MAE against `magick` for
+native FreeType and CoreText rasterization).
 
 ## Edit a take without rebuilding
 
