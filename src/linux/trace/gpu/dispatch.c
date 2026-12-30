@@ -84,7 +84,7 @@ static const char kernels[]={
 enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
        PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768,
        TriOn=65536, SpecAaOn=131072, Paged=262144, FireOn=524288, MediaOn=1048576,
-       RaysOn=2097152, StepsOn=4194304, GuidesOn=8388608, Cache=12 };
+       RaysOn=2097152, StepsOn=4194304, GuidesOn=8388608, PowerOn=16777216, Cache=12 };
 typedef struct {
   uint64_t used;
   unsigned key;
@@ -250,8 +250,8 @@ static const char *const wgsl_flags[]={"Maps","Gloss","Glass","Detail","Coat","A
     "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa"};
 // The first lines of a shader of the scene: what `key` turns on. Ray queries have to be asked for before anything else.
 static int opening(char *source,size_t room,unsigned key) {
-  int n=snprintf(source,room,"%sconst steps=%d.;const hasGuides=%s;\n",key&RaysOn ? "enable wgpu_ray_query;\n" : "",key&StepsOn ? ShutterSteps : 0,
-                 key&GuidesOn ? "true" : "false");
+  int n=snprintf(source,room,"%sconst steps=%d.;const hasGuides=%s;const localPick=%s;\n",key&RaysOn ? "enable wgpu_ray_query;\n" : "",
+                 key&StepsOn ? ShutterSteps : 0,key&GuidesOn ? "true" : "false",key&PowerOn ? "false" : "true");
   for (unsigned i=0;i<sizeof wgsl_flags/sizeof wgsl_flags[0];i++) {
     int written=snprintf(source+n,room-(size_t)n,"const has%s=%s;\n",wgsl_flags[i],key&(1u<<i) ? "true" : "false");
     if (written<0 || (size_t)(n+written)>=room) return -1;
@@ -700,6 +700,8 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
 #endif
   unsigned key=capability(e);
   if (layout.rays) key|=pt_rays_move(e->world) ? RaysOn|StepsOn : RaysOn;
+  const char *pick=getenv("BLOODSHOT_LIGHT_PICK");
+  if (pick && !strcmp(pick,"power")) key|=PowerOn;
   if (!s->device) {
     s->device=calloc(1,sizeof(TraceBuffers));
 #ifndef _WIN32

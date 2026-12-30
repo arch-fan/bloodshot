@@ -83,7 +83,8 @@ fn lampIgnore(m:Object)->u32 {
 const smallLightPickMax: u32 = 16u;
 struct LightPick { id:u32, pmf:f32, }
 fn isFiniteF32(x:f32)->bool {return (bitcast<u32>(x)&0x7f800000u)!=0x7f800000u;}
-fn smallLightActive()->bool {return cam.lights>1u && cam.lights<=smallLightPickMax;}
+// BLOODSHOT_LIGHT_PICK=power leaves it out: weighing them all at each bounce costs time.
+fn smallLightActive()->bool {return localPick && cam.lights>1u && cam.lights<=smallLightPickMax;}
 fn isDistantLight(m:Object)->bool {return m.finish.w==4. || m.finish.w==6.;}
 fn ltEmitEnergy(e:vec3f)->f32 {
     let c=max(e,vec3f(0));

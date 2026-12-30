@@ -122,6 +122,10 @@ blood run tools/linux_proof.blood
   software BVH unless `BLOODSHOT_SHUTTER_STEPS=8` is set. `BLOODSHOT_RAY_QUERY=0`
   turns ray queries off. When two faces lie at exactly the same depth, the card
   may return either one, while the software BVH returns the first one.
+* With 2 to 16 lights the `wgpu` tracer weighs all of them at each bounce, so that
+  a weak lamp near a surface is not lost beside strong ones that do not reach it.
+  `BLOODSHOT_LIGHT_PICK=power` picks them by their power alone: the picture is the
+  same with enough samples, it is faster, and has more noise in such a scene.
 * `BLOODSHOT_CHECKS=1` compiles the shaders of the engine with the bounds checks
   of wgpu, to look for a fault. The stamps of a film always have them.
 * `project preview` serves BGRA, PNG and JPEG over JSONL, and with
