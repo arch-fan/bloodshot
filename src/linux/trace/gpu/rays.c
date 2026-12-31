@@ -8,9 +8,10 @@ bool pt_rays_move(const World *w) {
   for (unsigned j=0;j<w->count;j++) if (w->objects[j].moves) return true;
   return false;
 }
-// Hair and foliage pose their triangles per instance: they keep the rope tree.
+// Hair and foliage pose their triangles per instance, cutouts ask a map at each hit, and spheres and
+// volumes have trees of their own: all of them keep the rope tree.
 bool pt_rays_fit(const World *w) {
-  if (w->bank->grooms) return false;
+  if (!bs_compute()->rays || w->bank->grooms || w->alpha || w->spheres || w->mediums) return false;
   for (unsigned j=0;j<w->count;j++) if (w->objects[j].canopy) return false;
   const char *steps=getenv("BLOODSHOT_SHUTTER_STEPS");
   return !pt_rays_move(w) || (steps && !strcmp(steps,"8"));
@@ -18,6 +19,17 @@ bool pt_rays_fit(const World *w) {
 static void drop_blas(Built *m) {
   for (unsigned k=0;k<ShutterSteps;k++) if (m->blas[k]) { wgpuBlasRelease(m->blas[k]); m->blas[k]=NULL; }
   m->serial=0;
+}
+void pt_rays_clear(TraceBuffers *b) {
+  Rays *r=b->rays;
+  if (!r) return;
+  for (size_t j=0;j<r->count;j++) drop_blas(r->meshes+j);
+  for (unsigned k=0;k<ShutterSteps;k++) if (r->own[k]) wgpuTlasRelease(r->own[k]);
+  bs_release(&r->corners);
+  bs_release(&r->indices);
+  free(r->meshes);
+  free(r);
+  b->rays=NULL;
 }
 static float moment(unsigned k) { return (k+.5f)/ShutterSteps; }
 // Builds a BLAS for each new mesh, eight for one that bends during the shutter,

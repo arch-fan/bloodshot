@@ -95,10 +95,9 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
       if ((s[ns-3]&PaintBit) && !paint_valid(tail+8*pose_vertices(s[ns-3]),s[ns-3]&CountMask))
         return "Scene3D paint outside [0,1]";
       Mesh m={.span=b->meshes[last].span};
-      if (!pt_mesh_rough(&m,tail,in.i)) return "cannot rebuild Scene3D pose";
+      if (!pt_mesh(&m,tail,in.i)) return "cannot rebuild Scene3D pose";
       pt_free_tree(&b->meshes[last].tree);
       b->meshes[last]=m;
-      b->rough=true;
       memcpy(b->vertices+cut,tail,4*(nv-cut));
       b->version++;
       bvh_stat_add(1, 0);
@@ -158,10 +157,9 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
     if ((ms[1]&PaintBit) && !paint_valid(next.vertices+8ull*(ms[0]+pose_vertices(ms[1])),n)) {
       free(donor); clear(&next); return "Scene3D paint outside [0,1]";
     }
-    if (!pt_mesh_rough(next.meshes+m,next.vertices+8ull*ms[0],in.i)) {
+    if (!pt_mesh(next.meshes+m,next.vertices+8ull*ms[0],in.i)) {
       free(donor); goto oom;
     }
-    next.rough=true;
     built_now++;
   }
   if (donor) {
@@ -170,9 +168,7 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
       if (o==UINT32_MAX) continue;
       next.meshes[m].tree=b->meshes[o].tree;
       next.meshes[m].flat=b->meshes[o].flat;
-      next.meshes[m].rough=b->meshes[o].rough;
       next.meshes[m].serial=b->meshes[o].serial;
-      next.rough|=next.meshes[m].rough;
       b->meshes[o].tree=(Tree){0};
     }
     free(donor);
@@ -323,7 +319,18 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
         if (!srt_valid(oa,ob))
           return "Scene3D moving_instance_trs requires orthogonal (shear-free) transforms with matching handedness";
       } else if (!invertible(oa,ob)) {
-        return "singular Scene3D transform";
+        static _Thread_local char msg[192];
+        unsigned obj=(k-CameraWords)/DrawWords;
+        unsigned tick=(unsigned)c[BS_CAM_SAMPLE_TICK];
+        int kind=(int)q[BS_DRAW_KIND_SLOT];
+        unsigned mesh=(unsigned)q[BS_DRAW_MESH_SLOT];
+        if (age)
+          snprintf(msg,sizeof msg,"singular Scene3D transform (frame %u, history age %u, object %u, kind %d, mesh %u)",
+                   tick,age,obj,kind,mesh);
+        else
+          snprintf(msg,sizeof msg,"singular Scene3D transform (frame %u, object %u, kind %d, mesh %u)",
+                   tick,obj,kind,mesh);
+        return msg;
       }
     }
     if (jets && !burst) return "Scene3D streams require a burst plume";
@@ -339,6 +346,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   if ((err=pt_mat_ext_bind_pending(s->maps))) return err;
   if ((err=pt_spheres_bind_pending(s->maps))) return err;
   if ((err=pt_mediums_bind_pending(s->maps))) return err;
+  if ((err=pt_maps_flush(s->maps))) return err;
   if (s->bank.grooms && (err=pt_grow_guides(&s->bank,p,stride))) return err;
   float *packet=realloc(s->packet,in.np*4);
   if (!packet) return "cannot stage Scene3D packet";
@@ -502,7 +510,10 @@ const char *pt_world(World *w,Scene *s,const float *c) {
   // Omit mask==0 handles (field lights, fog, mist, plumes, inactive or analytic
   // null-medium boxes) so non-intersectable draws never enter the instance TLAS.
   uint32_t active=0;
-  for (uint32_t j=0;j<count;j++) if (w->objects[j].mask) active++;
+  for (uint32_t j=0;j<count;j++) if (w->objects[j].mask) {
+    w->objects[j].box=boxes[j];
+    active++;
+  }
   if (active==count) {
     if (!pt_build(&w->tree,boxes,count)) goto oom;
   } else if (active) {
@@ -516,6 +527,26 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     if (ok) for (uint32_t k=0;k<active;k++) w->tree.order[k]=ids[w->tree.order[k]];
     free(ids);
     if (!ok) goto oom;
+  }
+  if (w->mists>4u) {
+    bool finite_mists=true;
+    for (uint32_t j=0;j<w->mists;j++) {
+      const Object *o=w->objects+w->lights[count-1u-j];
+      V r=vabs(o->open.b.x)+vabs(o->open.b.y)+vabs(o->open.b.z);
+      V lo_c=o->open.o,hi_c=o->open.o;
+      if (o->moves) {
+        V rc=vabs(o->close.b.x)+vabs(o->close.b.y)+vabs(o->close.b.z);
+        r=vmax(r,rc);
+        lo_c=vmin(lo_c,o->close.o);
+        hi_c=vmax(hi_c,o->close.o);
+      }
+      V a=lo_c-r,b=hi_c+r;
+      V pad=vmax(rgb(1.e-5f),(vmax(vabs(a),vabs(b))+r)*1.e-4f);
+      a-=pad; b+=pad;
+      if (!finite3(a) || !finite3(b)) { finite_mists=false; break; }
+      boxes[j]=(Box){a,b};
+    }
+    if (finite_mists && !pt_build(&w->mist_tree,boxes,w->mists)) goto oom;
   }
   free(boxes);
   if (total>0 && !w->stellar && w->light_count>1) {
@@ -580,6 +611,7 @@ void pt_release(World *w) {
     }
   }
   pt_free_tree(&w->tree);
+  pt_free_tree(&w->mist_tree);
   free(w->null_vols);
   free(w->light_tree);
   free(w->cache);

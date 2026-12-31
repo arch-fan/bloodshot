@@ -137,7 +137,7 @@ static const char *update_multi_in_place(Bank *b, Input in, const PatchRec *recs
     const PatchRec *pr = find_patch(recs, nrec, m);
     const float *src = pr ? pr->data : in.v + 8ull * s[4ull * m];
     built[d].span = b->meshes[m].span;
-    if (!pt_mesh_rough(&built[d], src, in.i)) {
+    if (!pt_mesh(&built[d], src, in.i)) {
       for (uint32_t q = 0; q < d; q++) pt_free_tree(&built[q].tree);
       free(built);
       free(dirty);
@@ -156,7 +156,6 @@ static const char *update_multi_in_place(Bank *b, Input in, const PatchRec *recs
     b->meshes[m] = built[d];
     memcpy(b->vertices + first_w, src, (size_t)(4ull * words));
   }
-  b->rough = true;
   b->version++;
   // Advance prefix when any non-final mesh changed so wgpu packet.c re-uploads
   // the full bank instead of taking its final-mesh-only tail update path.

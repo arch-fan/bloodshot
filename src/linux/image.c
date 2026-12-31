@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "../mac/err_shared.h"
+#include "../mac/linear_exr.h"
+#include "../gpu/color_transfer_abi.h"
 #include <png.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,9 +23,10 @@ uint64_t bloodshot_media_last_error(uint8_t *p, uint64_t n) {
 }
 uint64_t bs_linux_error(const char *);
 #include <cairo/cairo.h>
-#include <libexif/exif-data.h>
 #include <math.h>
+#include "../win/png_exif.h"
 #include "jpeg_read.h"
+#include "png_linear.h"
 
 static uint64_t store(uint8_t *pixels, uint32_t w, uint32_t h, uint64_t *meta) {
   for (unsigned i = 0; i < 64; i++) {
@@ -42,39 +45,26 @@ static uint64_t store(uint8_t *pixels, uint32_t w, uint32_t h, uint64_t *meta) {
   return bs_linux_error("image slot limit");
 }
 
-static unsigned orientation(const uint8_t *data, size_t size) {
-  unsigned result = 1;
-  if (size < 20 || png_sig_cmp(data, 0, 8))
-    return 0;
+// Drops PNG color-space chunks in place; caller must validate with bs_png_orientation() first.
+static size_t strip_png_color(uint8_t *data, size_t size) {
+  size_t out = 8;
   for (size_t pos = 8; pos <= size - 12;) {
-    uint32_t n = png_get_uint_32(data + pos);
-    if (n > size - pos - 12)
-      return 0;
+    const size_t chunk = (size_t)12 + png_get_uint_32(data + pos);
     const uint8_t *tag = data + pos + 4;
-    if (!memcmp(tag, "IEND", 4))
-      return n ? 0 : result;
-    if (!memcmp(tag, "eXIf", 4) && n <= 65535) {
-      // PNG eXIf starts at the TIFF header. libexif expects the APP1 prefix.
-      uint8_t *block = malloc(n + 6);
-      if (!block)
-        return 0;
-      memcpy(block, "Exif\0\0", 6);
-      memcpy(block + 6, tag + 4, n);
-      ExifData *ex = exif_data_new_from_data(block, n + 6);
-      free(block);
-      if (ex) {
-        ExifEntry *e = exif_data_get_entry(ex, EXIF_TAG_ORIENTATION);
-        if (e && e->data && e->size >= 2)
-          result = exif_get_short(e->data, exif_data_get_byte_order(ex));
-        exif_data_unref(ex);
-      }
+    const bool end = !memcmp(tag, "IEND", 4);
+    if (memcmp(tag, "cICP", 4) && memcmp(tag, "cHRM", 4) &&
+        memcmp(tag, "gAMA", 4) && memcmp(tag, "iCCP", 4) &&
+        memcmp(tag, "sRGB", 4)) {
+      if (out != pos) memmove(data + out, data + pos, chunk);
+      out += chunk;
     }
-    pos += (size_t)12 + n;
+    if (end) break;
+    pos += chunk;
   }
-  return 0;
+  return out;
 }
-uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
-                                       uint64_t *meta, uint64_t cap) {
+static uint64_t image_open_slice(const uint8_t *path, uint64_t len,
+                                 uint64_t *meta, uint64_t cap, bool raw_rgb) {
   if (!path || !len || len >= 4096 || memchr(path, 0, len) || !meta || cap < 3)
     return 0;
   char name[4096];
@@ -105,8 +95,11 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
     if (!pixels)
       goto bad;
   } else {
-    turn = read_ok ? orientation(data, size) : 0;
-    if (!turn || turn > 8 || !png_image_begin_read_from_memory(&im, data, size))
+    turn = read_ok && bs_is_png(data, size) ? bs_png_orientation(data, size) : 0;
+    if (!turn || turn > 8)
+      goto bad;
+    const size_t png_size = raw_rgb ? strip_png_color(data, size) : size;
+    if (!png_image_begin_read_from_memory(&im, data, png_size))
       goto bad;
     im.format = PNG_FORMAT_RGBA;
     // Treat untagged 16-bit PNGs (no sRGB/gAMA chunk) as sRGB, matching macOS
@@ -149,6 +142,78 @@ bad:
   png_image_free(&im);
   return 0;
 }
+uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
+                                    uint64_t *meta, uint64_t cap) {
+  return image_open_slice(path, len, meta, cap, false);
+}
+uint64_t bloodshot_image_open_raw_slice(const uint8_t *path, uint64_t len,
+                                        uint64_t *meta, uint64_t cap) {
+  return image_open_slice(path, len, meta, cap, true);
+}
+
+#pragma GCC visibility push(hidden)
+// Decode a PNG (8- or 16-bit, preserving alpha) or JPEG into associated
+// linear-sRGB RGBA16F with EXIF orientation applied. Caller frees *out_px.
+bool bs_image_decode_linear_rgba16f(const char *path, BsHalf **out_px,
+                                    uint32_t *out_w, uint32_t *out_h,
+                                    char *err, size_t cap) {
+  if (!path || !out_px || !out_w || !out_h) {
+    bs_err_set(err, cap, "invalid image decode arguments");
+    return false;
+  }
+  FILE *file = fopen(path, "rb");
+  if (!file) { bs_err_set(err, cap, "cannot open image frame"); return false; }
+  struct stat st;
+  if (fstat(fileno(file), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      st.st_size > 128 * 1024 * 1024) {
+    fclose(file);
+    bs_err_set(err, cap, "expected a regular image up to 128 MiB");
+    return false;
+  }
+  size_t size = (size_t)st.st_size;
+  uint8_t *data = malloc(size);
+  const bool read_ok = data && fread(data, 1, size, file) == size;
+  fclose(file);
+  uint8_t *jpg = NULL;
+  BsHalf *out = NULL;
+  const bool is_jpeg = read_ok && bs_is_jpeg(data, size);
+  if (is_jpeg) {
+    if (!bs_jpeg_valid(data, size, 16384u, 33554432u)) goto bad;
+    unsigned w = 0, h = 0, turn = bs_jpeg_orientation(data, size);
+    if (!turn || turn > 8) goto bad;
+    jpg = bs_jpeg_decode_rgba(data, size, 33554432u, &w, &h);
+    if (!jpg) goto bad;
+    out = malloc((size_t)w * h * 4u * sizeof(BsHalf));
+    if (!out) goto bad;
+    for (unsigned y = 0; y < h; y++)
+      for (unsigned x = 0; x < w; x++) {
+        const uint8_t *s = jpg + ((size_t)y * w + x) * 4u;
+        BsHalf *d = out + bs_oriented_pixel_index(x, y, w, h, turn) * 4u;
+        d[0] = bs_half_from_float(bs_srgb_to_lin((float)s[0] / 255.0f));
+        d[1] = bs_half_from_float(bs_srgb_to_lin((float)s[1] / 255.0f));
+        d[2] = bs_half_from_float(bs_srgb_to_lin((float)s[2] / 255.0f));
+        d[3] = BS_HALF_ONE;
+      }
+    *out_w = turn < 5 ? w : h;
+    *out_h = turn < 5 ? h : w;
+  } else {
+    unsigned turn = read_ok && bs_is_png(data, size) ? bs_png_orientation(data, size) : 0;
+    out = bs_png_decode_linear_rgba16f(data, size, turn, 33554432u, out_w, out_h);
+    if (!out) goto bad;
+  }
+  free(data);
+  free(jpg);
+  *out_px = out;
+  return true;
+bad:
+  bs_err_set(err, cap, is_jpeg ? "invalid, truncated or oversized JPEG"
+                               : "invalid, truncated or oversized PNG or JPEG");
+  free(data);
+  free(jpg);
+  free(out);
+  return false;
+}
+#pragma GCC visibility pop
 
 // Linux font and drawn equivalents, not system SF symbol artwork. Keep the
 // tint straight; the UI sampler handles conversion and premultiplication.
@@ -257,13 +322,13 @@ static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
 enum {
   BS_PNG_PATH_CAP = 4096u,
   BS_PNG_QUEUE_SLOTS = 16u,
-  BS_PNG_MAX_WORKERS = 8u,
+  BS_PNG_MAX_WORKERS = 16u,
 };
 
 // Cap total in-flight owned RGBA8 pixel buffers across a batch queue so 4K/8K
 // exports do not spike RAM; a single frame larger than this cap still runs
 // alone when no other job is in flight so submission never deadlocks.
-static const size_t BS_PNG_MAX_IN_FLIGHT_BYTES = 64u * 1024u * 1024u;
+static const size_t BS_PNG_MAX_IN_FLIGHT_BYTES = 128u * 1024u * 1024u;
 
 static bool validate_png_path(const uint8_t *ptr, uint64_t len) {
   return ptr && len > 0u && len < BS_PNG_PATH_CAP && !memchr(ptr, 0, (size_t)len);

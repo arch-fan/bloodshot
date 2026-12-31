@@ -61,7 +61,6 @@ typedef struct {
   Tree tree;
   float *posed;
   bool flat;
-  bool rough; // its tree is one leaf with all of it: see pt_refine
   uint64_t serial; // another one each time that its shape is another
 } Mesh;
 typedef struct {
@@ -71,7 +70,6 @@ typedef struct {
   uint32_t packed_nv; // float words including the active groom poses
   Mesh *meshes;
   bool deform,grooms;
-  bool rough; // some of its meshes are
   uint64_t version,prefix;
 } Bank;
 typedef struct Facet Facet;
@@ -83,6 +81,7 @@ typedef struct {
   Mesh *canopy;
   Pose open,close;
   Axes dual;
+  Box box; // world-space AABB saved when building the TLAS
   uint32_t mesh,mask;
   bool moves,null_med;
   float area,pmf,cdf;
@@ -126,6 +125,7 @@ typedef struct {
   V4 fog0,fog1,fog3,fog4,air0,air1;
   float fog_sun_inscatter,fog_anisotropy;
   Tree tree;
+  Tree mist_tree;
   bool panes,glass,dispersion,stellar,softboxes,nested_prio,med_analytic,med_tlas_nulls,alpha,holdout,reveal;
   unsigned pilots;
   const Object *orbit;
@@ -192,8 +192,6 @@ void pt_packs(World *world);
 void pt_free_tree(Tree *tree);
 bool pt_build(Tree *tree,const Box *boxes,uint32_t count);
 bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices);
-bool pt_mesh_rough(Mesh *mesh,const float *v,const uint32_t *indices);
-void pt_refine(const Bank *bank);
 void pt_set_coverage_key(uint32_t key);
 Hit pt_hit(const World *w, Ray r,float time,uint32_t mask,float start,float end);
 const char *pt_chart(const float *c,uint64_t nc,float *out,uint64_t n);
@@ -205,6 +203,8 @@ const char *pt_maps(Maps **maps,const uint32_t *p,uint32_t n);
 void pt_retain(Maps *maps);
 const char *pt_bind(Maps *maps,const Material *m,bool current);
 const char *pt_bind_ref(Maps *maps,uint32_t mask_ref);
+const char *pt_maps_flush(Maps *maps);
+void pt_maps_discard(Maps *maps);
 V pt_tex(const Maps *maps,float binding,bool color,V2 uv,V2 dx,V2 dy);
 float pt_tex_a(const Maps *maps,float binding,bool color,V2 uv,V2 dx,V2 dy);
 V2 pt_tex_size(const Maps *maps,float binding,bool color);

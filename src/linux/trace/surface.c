@@ -6,18 +6,7 @@
 
 // Smooth object-space value noise. Derivative is analytic: bump, wetness and
 // pigment can share the same field without six shifted evaluations per hit.
-static inline float relief_val(V p) {
-  V a=__builtin_elementwise_floor(p),u=p-a;
-  u=u*u*(3-2*u);
-  int x=(int)bound(a.x,-2.e9f,2.e9f), y=(int)bound(a.y,-2.e9f,2.e9f), z=(int)bound(a.z,-2.e9f,2.e9f);
-  unsigned k=x+379u*y+104729u*z;
-  V4 l={uniform(k),uniform(k+1),uniform(k+379),uniform(k+380)};
-  k+=104729u;
-  V4 h={uniform(k),uniform(k+1),uniform(k+379),uniform(k+380)};
-  V4 q=l+u.z*(h-l);
-  V2 rows=q.xz+u.x*(q.yw-q.xz);
-  return lerp(rows.x,rows.y,u.y)-.5f;
-}
+static inline float relief_val(V p) { return pt_relief_val(p); }
 static V4 relief(V p) {
   V a=__builtin_elementwise_floor(p),u=p-a;
   V du=6*u*(1-u);
@@ -32,7 +21,6 @@ static V4 relief(V p) {
   return (V4){du.x*lerp(q.y-q.x,q.w-q.z,u.y),du.y*(rows.y-rows.x),
               du.z*lerp(lerp(d.x,d.y,u.x),lerp(d.z,d.w,u.x),u.y),lerp(rows.x,rows.y,u.y)-.5f};
 }
-float pt_noise(V p) { return relief_val(p)+.5f; }
 
 #include "surface_detail.h"
 // Cache flat, rigid facet frames in world space. Keep both tangent
@@ -523,15 +511,22 @@ static bool receiver(const World *w,unsigned id,V start,V axis,float reach,float
   Ray ray={start,-axis};
   Hit h=pt_hit(w,ray,time,NearestShadow,0,reach);
   if (h.id!=id) return false;
+  const Object *o=w->objects+id;
+  const Material *m=&o->m;
+  bool has_metal_map=m->emit.w>0.f && (m->pbr.x || m->pbr.z);
   if (pt_is_sphere_hit(w,id)) {
     V hp=start-axis*h.t;
     V n=pt_sphere_hit_frame(w->spheres,h.tri,time,axis,&hp);
     if (dot(n,axis)*side<.66f) return false;
+    bool has_sss_mask=m->finish.w==0 && o->ext && (o->ext->present_bits&(1u<<BS_MAT_EXT_SUBSURFACE));
+    if (has_metal_map || has_sss_mask) {
+      Surface ss=pt_sphere_surface(w,h,ray,time,width,basis(-axis),false);
+      if (has_sss_mask && ss.tissue.x<.5f) return false;
+      if (has_metal_map && (ss.metal>=1.f || (ss.metal>0.f && metal_u<ss.metal))) return false;
+    }
     *out=(SkinPoint){hp,n,n};
     return true;
   }
-  const Object *o=w->objects+id;
-  const Material *m=&o->m;
   Face f=face(w,h,time);
   Triangle t=f.t;
   V n=f.normal;
@@ -539,7 +534,6 @@ static bool receiver(const World *w,unsigned id,V start,V axis,float reach,float
   V g=dot(n,t.g)>0 ? t.g : -t.g;
   const BsMatExt *ext=m->finish.w==0 ? o->ext : NULL;
   bool has_sss_mask=ext && (ext->present_bits&(1u<<BS_MAT_EXT_SUBSURFACE));
-  bool has_metal_map=m->emit.w>0.f && (m->pbr.x || m->pbr.z);
   if (m->maps.y || m->maps.z || has_sss_mask || has_metal_map) {
     V2 st=t.st+h.u*t.u+h.v*t.v;
     UV uv=footprint(st,t.u,t.v,t.edge,t.other,-axis,m->maps.w,width,basis(-axis));

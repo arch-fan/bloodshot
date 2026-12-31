@@ -43,7 +43,7 @@ struct Surface {
 // Keep a spawned ray origin past a wide triangle's float32 rounding bound (|v| >> |p|).
 inline float3 ray_origin_err(float3 p, float3 n, float err) {
     float3 q = ray_origin(p, n);
-    return dot(q - p, n) >= err ? q : ray_origin(p + n * err, n);
+    return (!has_wide_tri || dot(q - p, n) >= err) ? q : ray_origin(p + n * err, n);
 }
 // World-space normal error bound for barycentric reconstruction and plane-t on
 // large triangles whose vertices sit far from the hit point (32 * 2^-24 = 2^-19).
@@ -71,7 +71,7 @@ Facet surface_facet(device const Object &o, device const Vertex *mesh, device co
                     float2 bc, float time) {
     Vertex a=mesh[ix[0]], b=mesh[ix[1]], c=mesh[ix[2]];
     float consumed=0;
-#if MOVING == 2
+#if DEFORMING
     // The BLAS and the material must see the same surface. The end pose
     // follows the first; UVs are material coordinates, shared by both.
     if (o.span.y & kBsTwoPoses) {
@@ -105,7 +105,7 @@ Facet surface_facet(device const Object &o, device const Vertex *mesh, device co
 inline float3 triangle_hit_pos(device const Object &o, device const Vertex *mesh,
                                device const uint *ix, float2 bc, float time) {
     float3 p0=float3(mesh[ix[0]].p), p1=float3(mesh[ix[1]].p), p2=float3(mesh[ix[2]].p);
-#if MOVING == 2
+#if DEFORMING
     if (o.span.y & kBsTwoPoses) {
         device const Vertex *end=mesh+(o.span.y & kBsCountMask);
         p0=mix(p0,float3(end[ix[0]].p),time);
@@ -133,7 +133,7 @@ inline bool tri_hit_behind(device const Object &o, device const Vertex *vertices
     device const Vertex *mesh = vertices + o.span.x;
     device const uint *ix = indices + o.span.z + 3u * prim;
     float3 p0 = float3(mesh[ix[0]].p), p1 = float3(mesh[ix[1]].p), p2 = float3(mesh[ix[2]].p);
-#if MOVING == 2
+#if DEFORMING
     if (o.span.y & kBsTwoPoses) {
         device const Vertex *end = mesh + (o.span.y & kBsCountMask);
         p0 = mix(p0, float3(end[ix[0]].p), time);
@@ -160,10 +160,13 @@ inline bool tri_hit_behind(device const Object &o, device const Vertex *vertices
 inline float next_ray_t(float t) {
     return t < 0x1p-126f ? 0x1p-126f : as_type<float>(as_type<uint>(t) + 1u);
 }
-template <typename T, typename Q>
-inline auto forward_visible_hit(Q q, ray r, RayScene<T> s, uint mask, float time) {
-    auto h = visible_hit(q, r, s, mask, time);
+inline bool may_be_behind(Coverage cov, float dist) {
+    return has_wide_tri && (!(cov.behindBound > 0.f) || dist <= cov.behindBound);
+}
+template <typename T, typename Q, typename H>
+inline H skip_behind_visible_hit(Q q, ray r, RayScene<T> s, uint mask, float time, H h) {
     [[unroll(1)]] for (uint k = 0u; k < 8u && h.type == intersection_type::triangle; ++k) {
+        if (!may_be_behind(s.coverage, h.distance)) break;
         if (!tri_hit_behind(s.objects[h.instance_id], s.coverage.vertices,
                             s.coverage.indices, h.primitive_id,
                             r.origin, r.direction, time)) break;
@@ -174,23 +177,34 @@ inline auto forward_visible_hit(Q q, ray r, RayScene<T> s, uint mask, float time
     }
     return h;
 }
+template <typename T, typename Q>
+inline auto forward_visible_hit(Q q, ray r, RayScene<T> s, uint mask, float time) {
+    auto h = visible_hit(q, r, s, mask, time);
+    if (h.type == intersection_type::triangle && may_be_behind(s.coverage, h.distance))
+        return skip_behind_visible_hit(q, r, s, mask, time, h);
+    return h;
+}
 // When an any-hit query returns a triangle behind the ray origin, re-query
 // closest-hit from the original min_distance so a real occluder closer than
 // the spurious hardware distance is never skipped.
 template <typename T, typename Q, typename H>
-inline bool confirm_any_hit(Q q, ray r, RayScene<T> s, uint mask, float time, H h) {
-    if (h.type == intersection_type::none) return false;
-    if (h.type != intersection_type::triangle ||
-        !tri_hit_behind(s.objects[h.instance_id], s.coverage.vertices,
+inline bool confirm_any_hit_slow(Q q, ray r, RayScene<T> s, uint mask, float time, H h) {
+    if (!tri_hit_behind(s.objects[h.instance_id], s.coverage.vertices,
                         s.coverage.indices, h.primitive_id,
                         r.origin, r.direction, time)) return true;
     q.accept_any_intersection(false);
     return forward_visible_hit(q, r, s, mask, time).type != intersection_type::none;
 }
-inline PathHit forward_first_hit(World world, device const Object *objects, TieTable order,
-                                 ray r, uint mask, float time) {
-    PathHit h = first_hit(world, objects, order, r, mask, time);
+template <typename T, typename Q, typename H>
+inline bool confirm_any_hit(Q q, ray r, RayScene<T> s, uint mask, float time, H h) {
+    if (h.type == intersection_type::none) return false;
+    if (h.type != intersection_type::triangle || !may_be_behind(s.coverage, h.distance)) return true;
+    return confirm_any_hit_slow(q, r, s, mask, time, h);
+}
+inline PathHit skip_behind_first_hit(World world, device const Object *objects, TieTable order,
+                                                        ray r, uint mask, float time, PathHit h) {
     [[unroll(1)]] for (uint k = 0u; k < 8u && h.instance_id != ~0u; ++k) {
+        if (!may_be_behind(world.coverage, h.distance)) break;
 #if SPECIALIZE
         if (has_spheres && sphere_is_hit(world.spheres, h.instance_id)) break;
 #endif
@@ -204,7 +218,14 @@ inline PathHit forward_first_hit(World world, device const Object *objects, TieT
     }
     return h;
 }
-#if MOVING == 2
+inline PathHit forward_first_hit(World world, device const Object *objects, TieTable order,
+                                 ray r, uint mask, float time) {
+    PathHit h = first_hit(world, objects, order, r, mask, time);
+    if (h.instance_id != ~0u && may_be_behind(world.coverage, h.distance))
+        return skip_behind_first_hit(world, objects, order, r, mask, time, h);
+    return h;
+}
+#if DEFORMING
 // A comb ring has three transported radial normals and a seam duplicate.
 // Recover the knot tangent from two spokes, independent of which face
 // was hit. Interpolate those tangents rather than the triangle's UV slope.
@@ -354,12 +375,14 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             // Explicit subsurface mask overrides the legacy roughness_map.g/.b piggyback.
             tissue=float2(saturate(mask_sample1(bank,ext->subsurface,mc)),0.f);
         }
+        float ormAo=0.f;
         if (o.pbr.x>0) {
-            float2 orm=(useTri ? triplanar_map(bank,o.pbr.x,triP,n,triScale,pitch,false)
-                               : image_map(bank,o.pbr.x,tex,false)).gb;
-            rough*=orm.x;
-            if (has_mat_ext && weftShare>0.f) weftRough*=orm.x;
-            metallic*=orm.y;
+            float3 orm=useTri ? triplanar_map(bank,o.pbr.x,triP,n,triScale,pitch,false)
+                              : image_map(bank,o.pbr.x,tex,false);
+            ormAo=orm.r;
+            rough*=orm.g;
+            if (has_mat_ext && weftShare>0.f) weftRough*=orm.g;
+            metallic*=orm.b;
         }
         if (o.pbr.y>0) emission*=useTri ? triplanar_map(bank,o.pbr.y,triP,n,triScale,pitch,true)
                                         : image_map(bank,o.pbr.y,tex,true);
@@ -370,8 +393,9 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
         if (inst && o.aux_maps.y>0) {
             float aoStr=saturate(o.spec_tint.w);
             if (hasExt && (extBits & kExtAoStrength)) aoStr=saturate(mask_apply1(bank,ext->ao_strength,aoStr,mc));
-            float aoTex=(useTri ? triplanar_map(bank,o.aux_maps.y,triP,n,triScale,pitch,false)
-                                : image_map(bank,o.aux_maps.y,tex,false)).r;
+            float aoTex=o.aux_maps.y==o.pbr.x ? ormAo
+                        : (useTri ? triplanar_map(bank,o.aux_maps.y,triP,n,triScale,pitch,false)
+                                  : image_map(bank,o.aux_maps.y,tex,false)).r;
             ao=mix(1.f,saturate(aoTex),aoStr);
         }
         if (hasExt) {
@@ -403,7 +427,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
     Frame f = tangent_frame(basis,n,a,b,c);
     if (has_fiber && o.finish.w==0 && o.cone.w==6) {
         if (o.lamp.x==0 && (o.cone.z==3 || o.cone.z==4)) {
-#if MOVING == 2
+#if DEFORMING
             if (o.span.y&kBsTwoPoses) {
                 uint count=o.span.y&kBsCountMask;
                 float3 first=comb_axis(mesh,ix[0],count,time);

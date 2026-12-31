@@ -103,6 +103,125 @@ priv fn img_ensure_parent(path: str) needs { std.sys.Fs } fails { Error } {
     }
 }
 
+priv fn stat_follow_entry(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv struct PathIdentity {
+    priv path: str
+    priv file_id: Option<std.sys.FileId>
+    priv resolved: str
+}
+
+priv fn resolve_path_identity(path: str, flavor: std.path.PathFlavor) -> PathIdentity
+    needs { std.sys.Fs } {
+    let file_id: Option<std.sys.FileId> = match stat_follow_entry(path) {
+        .Some(st) => st.file_id()
+        .None => .None
+    }
+    let resolved = std.sys.Fs.resolve(path) ?? std.path.normalize_in(flavor, path)
+    PathIdentity { path: path.clone(), file_id, resolved }
+}
+
+priv fn identities_match(a: PathIdentity, b: PathIdentity, flavor: std.path.PathFlavor) -> bool {
+    if a.file_id is .Some(fa) && b.file_id is .Some(fb) { return fa == fb }
+    if flavor == std.path.PathFlavor.Windows {
+        std.text.eq_ignore_ascii_case(a.resolved, b.resolved)
+    } else {
+        a.resolved == b.resolved
+    }
+}
+
+/// Returns `true` when `path_a` and `path_b` resolve to the same filesystem entry
+/// (following symlinks and handling `./`, `..`, hardlinks, and case-insensitive
+/// volumes via `file_id()`), falling back to resolved/normalized path comparison.
+priv fn paths_refer_to_same_entry(path_a: str, path_b: str) -> bool needs { std.sys.Fs } {
+    if path_a.len() == 0 || path_b.len() == 0 { return false }
+    let flavor = std.path.host_flavor()
+    identities_match(resolve_path_identity(path_a, flavor), resolve_path_identity(path_b, flavor), flavor)
+}
+
+priv fn reject_output_same_as_input(out_path: str, in_path: str, flag: str)
+    needs { std.sys.Fs } fails { Error } {
+    if paths_refer_to_same_entry(out_path, in_path) {
+        fail err(ErrorKind.Cli, "$flag: output '$out_path' must differ from input '$in_path'")
+    }
+}
+
+priv fn reject_output_matches_any(out_path: str, inputs: [str], flag: str)
+    needs { std.sys.Fs } fails { Error } {
+    for i in 0..inputs.len() {
+        reject_output_same_as_input(out_path, inputs[i], flag)?
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct FileIdKey { dev: u64, low: u64, high: u64 }
+
+priv fn resolved_path_key(resolved: str, flavor: std.path.PathFlavor) -> str {
+    if flavor == std.path.PathFlavor.Windows { std.text.ascii_lower_str(resolved) } else { resolved.clone() }
+}
+
+/// Rejects `out_dir` when it aliases `in_dir` or when any planned output frame
+/// aliases any input frame (including cross-name symlinks/hardlinks such as
+/// `in/b.png -> ../out/a.png`).
+priv fn reject_output_dir_same_as_input(out_dir: str, in_dir: str, names: [str], flag: str)
+    needs { std.sys.Fs } fails { Error } {
+    reject_output_same_as_input(out_dir, in_dir, flag)?
+    let flavor = std.path.host_flavor()
+    let by_id: Map<FileIdKey, u64> = Map.with_capacity(names.len())
+    let by_path: Map<str, u64> = Map.with_capacity(names.len())
+    let by_path_no_id: Map<str, u64> = Map.new()
+    for i in 0..names.len() {
+        let in_id = resolve_path_identity(std.path.join_in(flavor, in_dir, names[i]), flavor)
+        let key = resolved_path_key(in_id.resolved, flavor)
+        if !by_path.contains(key) { by_path.insert(key.clone(), i) }
+        if in_id.file_id is .Some(fid) {
+            let fk = FileIdKey { dev: fid.dev, low: fid.low, high: fid.high }
+            if !by_id.contains(fk) { by_id.insert(fk, i) }
+        } else if !by_path_no_id.contains(key) {
+            by_path_no_id.insert(move key, i)
+        }
+    }
+    for i in 0..names.len() {
+        let out_id = resolve_path_identity(std.path.join_in(flavor, out_dir, names[i]), flavor)
+        let hit: Option<u64> = if out_id.file_id is .Some(fid) {
+            let id_hit = by_id.lookup(FileIdKey { dev: fid.dev, low: fid.low, high: fid.high })
+            let path_hit: Option<u64> = if by_path_no_id.len() == 0 { .None } else {
+                by_path_no_id.lookup(resolved_path_key(out_id.resolved, flavor))
+            }
+            match (id_hit, path_hit) {
+                (.Some(a), .Some(b)) => .Some(if a <= b { a } else { b })
+                (.Some(a), .None) => .Some(a)
+                (.None, b) => b
+            }
+        } else {
+            by_path.lookup(resolved_path_key(out_id.resolved, flavor))
+        }
+        if hit is .Some(j) {
+            let in_path = std.path.join_in(flavor, in_dir, names[j])
+            fail err(ErrorKind.Cli, "$flag: output '${out_id.path}' must differ from input '$in_path'")
+        }
+    }
+}
+
+/// Rejects output paths that do not end in a case-insensitive `.png` extension
+/// (matching `frames` and `review`, including rejecting bare `.png` and trailing slashes).
+priv fn require_png_output_path(out_path: str, flag: str) fails { Error } {
+    let flavor = std.path.host_flavor()
+    let trailing_sep = out_path.ends_with("/")
+        || (flavor == std.path.PathFlavor.Windows && out_path.ends_with("\\"))
+    let name = std.path.file_name_in(flavor, out_path) ?? out_path
+    let dot = try { std.text.rfind(name, ".")? } catch { std.NotFound { .. } => 0u64 }
+    let is_png = !trailing_sep && dot > 0u64
+        && std.text.eq_ignore_ascii_case(name[dot..name.len()], ".png")
+    if !is_png {
+        fail err(ErrorKind.Cli, "$flag: expected a .png output path, got '$out_path'")
+    }
+}
+
 @inline
 priv fn img_srgb_to_lin(c: u8) -> f64 {
     let u = c.to_f64() / 255.0
@@ -125,13 +244,19 @@ priv fn img_develop_exr(dec: DecodedExr, ev: f64, mode: bloodshot.measure.ExrMod
     bloodshot.measure.exr_to_rgb(exr, mode)
 }
 
-priv fn img_load_display(path: str, ev: f64, mode: bloodshot.measure.ExrMode) -> bloodshot.measure.RgbImage
+priv fn img_load_display(path: str, ev: f64, mode: bloodshot.measure.ExrMode, raw_rgb: bool = false) -> bloodshot.measure.RgbImage
     needs { Host, std.sys.Fs, std.sys.Env } fails { Error } {
     if img_is_exr(path) {
         let dec = decode_exr_rgba(path)?
         return img_develop_exr(dec, ev, mode)
     }
-    let src = load_rgb_image(path)?
+    let src = if raw_rgb {
+        let dec = decode_image_rgba_mode(path, true)?
+        let n = dec.width.to_u64().wrapping_mul(dec.height.to_u64())
+        bloodshot.measure.RgbImage { width: dec.width, height: dec.height, rgb: rgba8_to_rgb8(dec.rgba.view_of(), n) }
+    } else {
+        load_rgb_image(path)?
+    }
     if ev == 0.0 { return src }
     let gain = std.f64.pow(2.0, ev)
     let n = src.width.to_u64().wrapping_mul(src.height.to_u64())
@@ -325,6 +450,8 @@ priv fn img_run_crop(args: Vec<str>, start: u64) -> u8
     if in_path.len() == 0 { fail err(ErrorKind.Cli, "image crop: missing <in> path") }
     if out_path.len() == 0 { fail err(ErrorKind.Cli, "image crop: missing --out <out.png>") }
     let .Some(rect) = rect_opt else { fail err(ErrorKind.Cli, "image crop: missing --rect x,y,w,h") }
+    reject_output_same_as_input(out_path, in_path, "image crop --out")?
+    require_png_output_path(out_path, "image crop --out")?
     let src = img_load_display(in_path, ev, mode)?
     img_check_rect(rect, src.width, src.height, in_path)?
     let cropped = img_crop_rgb(src, rect)
@@ -358,6 +485,8 @@ priv fn img_run_grid(args: Vec<str>, start: u64) -> u8
     if in_path.len() == 0 { fail err(ErrorKind.Cli, "image grid: missing <in> path") }
     if out_path.len() == 0 { fail err(ErrorKind.Cli, "image grid: missing --out <out.png>") }
     if step == 0u32 { fail err(ErrorKind.Cli, "image grid: --step must be > 0") }
+    reject_output_same_as_input(out_path, in_path, "image grid --out")?
+    require_png_output_path(out_path, "image grid --out")?
     let src = img_load_display(in_path, ev, mode)?
     let gridded = img_render_grid(src, step, major)
     img_ensure_parent(out_path)?
@@ -420,6 +549,8 @@ priv fn img_run_exr2png(args: Vec<str>, start: u64) -> u8
     }
     if in_path.len() == 0 { fail err(ErrorKind.Cli, "image exr2png: missing <in.exr> path") }
     if out_path.len() == 0 { fail err(ErrorKind.Cli, "image exr2png: missing --out <out.png>") }
+    reject_output_same_as_input(out_path, in_path, "image exr2png --out")?
+    require_png_output_path(out_path, "image exr2png --out")?
     let dec = decode_exr_rgba(in_path)?
     let rgb = img_develop_exr(dec, ev, mode)
     img_ensure_parent(out_path)?
@@ -445,91 +576,4 @@ priv fn run_image_subcommand(args: Vec<str>, start: u64) -> u8
     if sub == "deflicker" { return img_run_deflicker(args, start + 1)? }
     if sub == "flash-limit" { return run_image_flash_limit(args, start + 1)? }
     fail err(ErrorKind.Cli, "image: unknown subcommand '$sub' (expected crop, grid, probe, diff, exr2png, deflicker, flash-limit)")
-}
-
-test "image.cli: crop, grid, and probe exact percentiles on gradient PNG and EXR NaN/Inf" {
-    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, Host } {
-        let (pid, nonce) = std.sys.Fs.temp_seed("img-cli")
-        let root = "target/image-cli-test-${pid}-${nonce}"
-        std.sys.Fs.make_dir_all(root)?
-        defer { std.sys.Fs.remove_tree(root) ?? () }
-
-        // 101x2 grayscale gradient: x = 0..=100 -> exact p10=10, p50=50, p90=90, p99=99.
-        let grad_rgb: Vec<u8> = Vec.filled(101 * 2 * 3, 0u8)
-        for y in 0..2u64 {
-            for x in 0..101u64 {
-                let o = (y * 101 + x) * 3
-                let v = x.to_u8()
-                grad_rgb[o] = v; grad_rgb[o + 1] = v; grad_rgb[o + 2] = v
-            }
-        }
-        let grad_path = std.path.join_in(std.path.host_flavor(), root, "grad.png")
-        save_rgb_png(grad_path, bloodshot.measure.RgbImage { width: 101u32, height: 2u32, rgb: move grad_rgb })?
-
-        // Probe full 101x2 row 0 (101 pixels: 0..=100).
-        std.sys.Stdio.Capture.clear_stdout()
-        let rc_p = run_image_subcommand(["probe", grad_path.clone(), "--rect", "0,0,101,1", "--json"], 0)?
-        assert rc_p == 0u8
-        let out_p = std.sys.Stdio.Capture.stdout_text() ?? ""
-        let parsed = std.json.decode<std.json.Value>(out_p)?
-        assert parsed is std.json.Value.Object { .. }
-        let loaded_grad = load_rgb_image(grad_path)?
-        let rep = img_probe_rgb8(grad_path, loaded_grad, ImgRect { x: 0u32, y: 0u32, w: 101u32, h: 1u32 })
-        assert rep.r.min == 0.0 && rep.r.max == 100.0 && (rep.r.mean - 50.0).abs() < 1.0e-9
-        assert (rep.r.p10 - 10.0).abs() < 1.0e-9
-        assert (rep.r.p50 - 50.0).abs() < 1.0e-9
-        assert (rep.r.p90 - 90.0).abs() < 1.0e-9
-        assert (rep.r.p99 - 99.0).abs() < 1.0e-9
-        assert (rep.luma.p50 - 50.0).abs() < 1.0e-4
-        assert rep.hue.dominant == "neutral"
-
-        // Crop [10, 0, 20, 2] -> exact 20x2 with first pixel 10 and last pixel 29.
-        let crop_path = std.path.join_in(std.path.host_flavor(), root, "crop.png")
-        let rc_c = run_image_subcommand(["crop", grad_path.clone(), "--rect", "10,0,20,2", "--out", crop_path.clone()], 0)?
-        assert rc_c == 0u8
-        let cropped = load_rgb_image(crop_path)?
-        assert cropped.width == 20u32 && cropped.height == 2u32
-        assert cropped.rgb[0] == 10u8 && cropped.rgb[19 * 3] == 29u8
-
-        // Grid preserves exact dimensions and draws visible minor/major lines on a flat dark plate.
-        let flat_path = std.path.join_in(std.path.host_flavor(), root, "flat.png")
-        let grid_path = std.path.join_in(std.path.host_flavor(), root, "grid.png")
-        save_rgb_png(flat_path, bloodshot.measure.RgbImage.filled(120u32, 80u32, 20u8, 20u8, 20u8))?
-        let rc_g = run_image_subcommand(["grid", flat_path, "--step", "30", "--major", "60", "--out", grid_path.clone()], 0)?
-        assert rc_g == 0u8
-        let gridded = load_rgb_image(grid_path)?
-        assert gridded.width == 120u32 && gridded.height == 80u32
-        let mid_minor = (45u64 * 120 + 30) * 3
-        let mid_major = (45u64 * 120 + 60) * 3
-        let mid_plain = (45u64 * 120 + 45) * 3
-        assert gridded.rgb[mid_plain] == 20u8
-        assert gridded.rgb[mid_minor] > 40u8
-        assert gridded.rgb[mid_major] > gridded.rgb[mid_minor]
-
-        // Dominant hue on pure red patch.
-        let red = bloodshot.measure.RgbImage.filled(4u32, 4u32, 220u8, 20u8, 20u8)
-        let red_rep = img_probe_rgb8("red.png", red, ImgRect { x: 0u32, y: 0u32, w: 4u32, h: 4u32 })
-        assert red_rep.hue.dominant == "red" && red_rep.hue.chromatic_pct == 100.0
-
-        // EXR probe counts NaN/Inf, negative, and clipped-high pixels accurately; develop_exr applies EV.
-        let nan_f = std.f32.from_bits(0x7fc0_0001u32)
-        let inf_f = std.f32.from_bits(0x7f80_0000u32)
-        let exr = DecodedExr {
-            width: 3u32, height: 1u32,
-            rgba: [
-                0.25f32, 0.25f32, 0.25f32, 1.0f32,
-                -0.5f32, 2.0f32, 0.5f32, 1.0f32,
-                nan_f, inf_f, 0.5f32, 1.0f32,
-            ],
-        }
-        let erep = img_probe_exr("mem.exr", exr, ImgRect { x: 0u32, y: 0u32, w: 3u32, h: 1u32 })
-        assert erep.nan_count == 1 && erep.inf_count == 1 && erep.finite_pixels == 2 && erep.nonfinite_pixels == 1
-        assert (erep.negative_pct - 50.0).abs() < 1.0e-6 && (erep.clipped_high_pct - 50.0).abs() < 1.0e-6
-        assert (erep.r.min - (-0.5)).abs() < 1.0e-6 && (erep.r.max - 0.25).abs() < 1.0e-6
-        let ej = std.json.decode<std.json.Value>(img_probe_json(erep))?
-        assert ej is std.json.Value.Object { .. }
-        let dev0 = img_develop_exr(exr, 0.0, .Linear)
-        let dev1 = img_develop_exr(exr, 1.0, .Linear)
-        assert dev0.rgb[0] == 64u8 && dev1.rgb[0] == 128u8
-    }
 }

@@ -25,10 +25,12 @@ typedef struct Rays {
 bool pt_rays_fit(const World *w);
 bool pt_rays_move(const World *w); // something other than the camera
 const char *pt_rays_build(Compute *g,TraceBuffers *b,const World *w);
+void pt_rays_clear(TraceBuffers *b);
 static inline const void *const *pt_rays_tlas(const TraceBuffers *b) { return (const void *const *)b->rays->tlas; }
 #else
 static inline bool pt_rays_fit(const World *) { return false; }
 static inline bool pt_rays_move(const World *) { return false; }
 static inline const char *pt_rays_build(Compute *,TraceBuffers *,const World *) { return "ray queries are not in this build"; }
+static inline void pt_rays_clear(TraceBuffers *) {}
 static inline const void *const *pt_rays_tlas(const TraceBuffers *) { return NULL; }
 #endif

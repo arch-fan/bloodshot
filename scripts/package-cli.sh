@@ -90,8 +90,9 @@ else
 fi
 
 if [[ "$TARGET" == linux-* ]]; then
-  # shellcheck source=scripts/lib/wgpu.sh
-  source "$ROOT/scripts/lib/wgpu.sh"
+  export BLOOD_BIN="$BLOOD"
+  # shellcheck source=scripts/lib/env.sh
+  source "$ROOT/scripts/lib/env.sh"
 fi
 
 CLI_SRC="$ROOT/src/cli/bloodshot.blood"
@@ -105,6 +106,18 @@ restore() {
 trap restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+if [[ "$TARGET" == linux-* ]]; then
+  require_linux_ui_headers
+  # Link GLU's tessellator statically so the release starts on machines without libGLU.
+  GLU_CC="$(command -v "${BLOOD_CC:-${CC:-clang}}")"
+  GLU_A="$("$GLU_CC" -print-file-name=libGLU.a)"
+  [[ -f "$GLU_A" ]] || { echo "package-cli.sh: missing libGLU.a (Debian/Ubuntu: libglu1-mesa-dev)" >&2; exit 1; }
+  ln -s "$GLU_A" "$CACHE_DIR/libGLU.a"
+  printf '#!/bin/sh\nexec "%s" -Qunused-arguments -L"%s" "$@"\n' "$GLU_CC" "$CACHE_DIR" > "$CACHE_DIR/cc"
+  chmod +x "$CACHE_DIR/cc"
+  export BLOOD_CC="$CACHE_DIR/cc"
+fi
 
 # Stamp version and release channel (check builds follow the dev feed).
 STAMP_CHANNEL="$CHANNEL"
@@ -335,17 +348,32 @@ if [[ "$TARGET" == "windows-x64" ]]; then
 fi
 
 [[ "$OUT" == /* ]] || OUT="${PWD%/}/$OUT"
+if [[ -d "$OUT" ]]; then
+  echo "package-cli.sh: cannot write binary $OUT: path is a directory" >&2
+  exit 1
+fi
 mkdir -p "$(dirname "$OUT")" "$ROOT/target"
+STAGE_DIR="$(mktemp -d "$(dirname "$OUT")/.package-cli.XXXXXX")"
+TMP_OUT="$STAGE_DIR/bloodshot"
+unset BLOOD_DB
 (
   cd "$ROOT"
   "$BLOOD" load .
-  "$BLOOD" build bloodshot.cli.main -o "$OUT" --frozen
+  "$BLOOD" build bloodshot.cli.main -o "$TMP_OUT" --frozen
 )
-chmod +x "$OUT"
+chmod +x "$TMP_OUT"
+if [[ "$TARGET" == linux-* ]]; then
+  reject_linux_ui_stub_bin "$TMP_OUT" "bloodshot" "bash scripts/package-cli.sh --target $TARGET --version $VERSION --channel $CHANNEL --out <path>"
+  if readelf -d "$TMP_OUT" 2>/dev/null | grep -q 'NEEDED.*libGLU'; then
+    echo "package-cli.sh: bloodshot links libGLU dynamically (expected static libGLU.a)" >&2
+    exit 1
+  fi
+fi
 
-got="$("$OUT" --version)"
+got="$("$TMP_OUT" --version)"
 [[ "$got" == "bloodshot $VERSION" ]] || {
   echo "package-cli.sh: expected 'bloodshot $VERSION', got '$got'" >&2
   exit 1
 }
+mv -f "$TMP_OUT" "$OUT"
 echo "Built $OUT ($got, channel=$STAMP_CHANNEL)"

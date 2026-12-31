@@ -47,6 +47,7 @@ float probe_weight(constant Camera &c, float3 pos, float3 n) {
     return 1.f - smoothstep(.5f, 1.5f, length(coord - clamped));
 }
 uint lamp_ignore(device const Object &lamp) {
+    if (!has_shadow_groups) return 0u;
     float k = lamp.finish.w;
     return (k == 1 || k == 2 || k == 3 || k == 7 || k == 8) ? uint(lamp.cone.w) : 0u;
 }
@@ -122,13 +123,6 @@ float plasma_noise(float3 p) {
     return mix(u.x,u.y,f.y);
 }
 
-#if MOVING == 2
-#define WORLD_TAGS instancing,instance_motion,primitive_motion
-#elif MOVING
-#define WORLD_TAGS instancing,instance_motion
-#else
-#define WORLD_TAGS instancing
-#endif
 using Tree=acceleration_structure<WORLD_TAGS>;
 using Query=intersector<triangle_data,WORLD_TAGS>;
 auto intersect_ray(intersector<triangle_data,instancing> q,ray r,instance_acceleration_structure tree,uint mask,float) {
@@ -159,7 +153,8 @@ Lens lens_at(constant Camera &c, float time) {
     if (dot(diff,diff)<=1e-20f) diff=c.target.xyz-c.eye.xyz;
     float3 f=dot(diff,diff)>1e-20f ? normalize(diff) : float3(0,0,1), right=lens_right(-f);
     float spin=c.bank.y-c.bank.x;
-    float a=(c.bank.x+t*(spin-360.f*rint(spin/360.f)))*.01745329252f;
+    // Keep IEEE division under MTLMathModeRelaxed so near-half-turn wraps match CPU and PassReveal3D.
+    float a=(c.bank.x+t*(spin-360.f*round(precise::divide(spin,360.f))))*.01745329252f;
     right=cos(a)*right-sin(a)*cross(right,f);
     if (t>0) {
         float3 open_diff=c.target.xyz-c.eye.xyz;

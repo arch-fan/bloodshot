@@ -18,6 +18,7 @@
 // reads the bound table via indexAt() instead of a 12 KiB WGSL const array.
 enum { FuzzWords=sizeof k_fuzz_ltc/sizeof k_fuzz_ltc[0] };
 static_assert(FuzzWords==3072 && sizeof k_fuzz_ltc==FuzzWords*4 && FuzzWords%4==0);
+static_assert(BS_STORAGE_LIMIT/sizeof(DrawPacket)<(1u<<24));
 
 typedef struct {
   Node *nodes;
@@ -66,6 +67,9 @@ static void append(Stream *s,const Tree *tree,const Bank *bank,const Span *span)
 static size_t sat_add_sz(size_t a,uint64_t b) {
   return b>(uint64_t)(SIZE_MAX-a) ? SIZE_MAX : a+(size_t)b;
 }
+#include "packet_medium.h"
+#include "packet_spheres.h"
+#include "packet_mat_ext.h"
 // Each binary SAH has (nodes + 1) / 2 leaves, each with one length word.
 static void size_mesh(Layout *p,const Mesh *m) {
   p->nodes=sat_add_sz(p->nodes,m->tree.used);
@@ -127,60 +131,27 @@ static const Mips *bound_role(const Maps *m,unsigned j) {
   const Image *image=m->images+j/2;
   return image->active&(1u<<(j%2)) ? &image->role[j%2] : &empty;
 }
-static bool mat_ext_unsupported(const BsMatExt *ext,bool visible) {
-  // pt_mediums_attach clears mask on optically inactive ior==1 null-medium boxes
-  // so they can stay on wgpu; guard any still-visible medium_id defensively.
-  // World-space triplanar_scale (BS_WEATHER_TRIPLANAR) and specular_aa run on wgpu.
-  return ext && (ext->present_bits || ext->matte_group ||
-                 (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
-                 (visible && ext->medium_id) ||
-                 ext->dielectric_priority ||
-                 ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
-                 ext->sheer || ext->fiber_tt || ext->fiber_tint);
-}
-static bool mat_ext_wgpu(const Object *o) {
-  const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
-  return ext && (((ext->weather_flags&BS_WEATHER_TRIPLANAR) && ext->triplanar_scale>0.f) ||
-                 ext->specular_aa>0.f);
-}
-const char *pt_layout(const Exposure *e,Layout *p) {
+static const char *lay(const Exposure *e,Layout *p,bool rays) {
   const World *w=e->world;
   const Bank *bank=w->bank;
-  if (w->spheres) return "Scene3D SphereCloud3D is unsupported on wgpu";
-  if (w->mediums) return "Scene3D Medium3D is unsupported on wgpu";
-  if (w->alpha) return "Scene3D alpha_map is unsupported on wgpu";
-  if (w->holdout) return "Scene3D holdout is unsupported on wgpu";
-  if (w->reveal) return "Scene3D PassReveal3D is unsupported on wgpu";
-  if (w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
-      w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f)
-    return "Scene3D extended Fog and Air3D fields are unsupported on wgpu";
-  if (w->dome && w->c[BS_CAM_HDRI_SOURCE]>0.f &&
-      w->c[BS_CAM_HDRI_SOURCE]!=floorf(w->c[BS_CAM_HDRI_SOURCE]))
-    return "Scene3D Environment3D.linear_filter is unsupported on wgpu";
-  if (e->groups) return "Scene3D light-group AOVs are unsupported on wgpu";
-  if (e->matte) {
-    // Under auto/unset, fall back to CPU so matte is written instead of skipped;
-    // explicit BLOODSHOT_TRACE=wgpu still renders other AOVs and skips matte.
-    const char *mode=getenv("BLOODSHOT_TRACE");
-    if (!mode || strcmp(mode,"wgpu")) return "Scene3D matte AOV is unsupported on wgpu";
-  }
-  bool has_ext=false;
-  for (unsigned j=0;j<w->count;j++) {
-    if (mat_ext_unsupported(w->objects[j].ext,w->objects[j].mask!=0u))
-      return "Scene3D MatExt is unsupported on wgpu";
-    if (mat_ext_wgpu(w->objects+j)) has_ext=true;
+  uint64_t total_draws=(uint64_t)w->count+w->sphere_clouds;
+  bool has_ext=false,has_fa=pt_has_fog_air_ext(w);
+  for (uint64_t j=0;j<total_draws;j++) {
+    const char *me_err=pt_mat_ext_unsupported(w->objects[j].ext,w->objects[j].mask!=0u,
+                                              w->mediums!=NULL,j>=w->count);
+    if (me_err) return me_err;
+    if (j<w->count && pt_mat_ext_basic(w->objects+j)) has_ext=true;
   }
   if (e->width>65535*8) return "Scene3D width exceeds wgpu dispatch limit";
-  if (w->count*sizeof(DrawPacket)>BS_STORAGE_LIMIT) return "Scene3D draws exceed a 128 MiB wgpu binding";
-  *p=(Layout){.words=FuzzWords,.vertices=bank->packed_nv/8,.mat_ext=has_ext};
-  p->rays=bs_compute()->rays && pt_rays_fit(w);
+  if (total_draws>BS_STORAGE_LIMIT/sizeof(DrawPacket)) return "Scene3D draws exceed a 128 MiB wgpu binding";
+  *p=(Layout){.words=FuzzWords,.vertices=bank->packed_nv/8,.mat_ext=has_ext,.fog_air_ext=has_fa};
+  p->rays=rays;
   if (p->rays) {
     // No nodes. Four words for each triangle: its three vertices and its own ID, as in a leaf.
     p->nodes=1;
     for (size_t j=0;j<bank->ns/4;j++) p->words=sat_add_sz(p->words,4ull*(bank->meshes[j].span.length/3));
     p->words=aligned(p->words);
   } else {
-  pt_refine(bank);
   // Align the final BLAS as well as the end of the bank. If a pose
   // replaces it, its first leaf never shares a texel with the prefix.
   size_t last=bank->ns/4-1;
@@ -195,17 +166,24 @@ const char *pt_layout(const Exposure *e,Layout *p) {
     size_mesh(p,m);
     p->vertices=sat_add_sz(p->vertices,2ull*(m->span.count&CountMask));
   }
-  p->nodes=sat_add_sz(p->nodes,w->tree.used);
-  uint64_t tlas_words=w->tree.used ? (uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2 : 0ull;
-  p->words=sat_add_sz(p->words,tlas_words);
+  const char *sp_err=pt_spheres_size(w,&p->sphere_nodes,&p->sphere_words);
+  if (sp_err) return sp_err;
+  p->nodes=sat_add_sz(sat_add_sz(p->nodes,w->tree.used),p->sphere_nodes);
   }
-  uint64_t ext_words=has_ext ? 2ull*w->count : 0ull;
+  uint64_t tlas_words=p->rays ? 0ull : w->tree.used ? (uint64_t)w->count+((uint64_t)w->tree.used+1ull)/2 : 0ull;
+  const char *med_err=pt_medium_words(w,&p->medium_words,&p->vol_words);
+  if (med_err) return med_err;
+  const char *me_err=pt_mat_ext_size(w,total_draws,&p->me_words);
+  if (me_err) return me_err;
+  uint64_t fa_words=has_fa ? (uint64_t)FogAirExtWords : 0ull;
+  uint64_t ext_words=(has_ext || p->me_words || p->medium_words || has_fa) ? 2ull*w->count : 0ull;
   if (w->light_tree) {
     const BsLightTreeHeader *hdr=(const BsLightTreeHeader *)w->light_tree;
     size_t lt_bytes=bs_light_tree_buffer_size(hdr->finite_count,hdr->light_count,hdr->distant_count,NULL,NULL);
     p->light_tree_words=lt_bytes/4u;
   }
-  p->words=aligned(sat_add_sz(sat_add_sz(p->words,ext_words),p->light_tree_words));
+  size_t prefix=aligned(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(sat_add_sz(p->words,tlas_words),p->sphere_words),p->me_words),fa_words),ext_words),p->medium_words),p->light_tree_words));
+  p->words=sat_add_sz(prefix,p->vol_words);
   const Maps *m=w->maps;
   p->sky=sat_add_sz(0,2ull*m->used);
   for (unsigned j=0;j<2*m->used;j++) {
@@ -252,11 +230,18 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   p->rows=262144/e->width;
   if (!p->rows) p->rows=1;
   if (p->rows>e->height) p->rows=e->height;
-  while (tile_bytes(e,p->rows)>BS_STORAGE_LIMIT) {
+  size_t planes=(w->c[BS_CAM_DENOISE_PASSES]!=0 ? 2u : 1u)+((e->media || e->matte) ? 1u : 0u)+(e->groups ? 2u : 0u);
+  while (tile_bytes(e,p->rows)>BS_STORAGE_LIMIT ||
+         (uint64_t)p->rows*e->width*planes*sizeof(Pixel)>BS_STORAGE_LIMIT) {
     p->rows/=2;
     if (!p->rows) return "Scene3D fields exceed a 128 MiB wgpu binding";
   }
   return NULL;
+}
+const char *pt_layout(const Exposure *e,Layout *p) {
+  const char *err=lay(e,p,pt_rays_fit(e->world));
+  // The texture pages are only for the rope tree.
+  return !err && p->rays && p->paged ? lay(e,p,false) : err;
 }
 // For a small final mesh (<= 512 triangles), leave enough room for a sampled
 // pose's SAH to split differently on every tap without reallocating. Larger
@@ -265,28 +250,40 @@ static size_t with_slack(size_t size,size_t extra,size_t limit) {
   if (size>=limit) return size;
   return extra<=limit-size ? size+extra : limit;
 }
-// What the materials and the lights ask for goes behind the geometry, `at` words from the start of the table.
-static size_t tail(uint32_t *words,size_t at,const World *w,const Layout *p,Batch *batch) {
-  size_t n=0;
+// What the materials, the air and the lights ask for goes behind the geometry.
+static const char *tail(Compute *g,TraceBuffers *b,Stream *s,const World *w,const Layout *p,Batch *batch,
+                        bool replace,uint64_t prev_bank) {
   batch->ext_base=0;
-  if (p->mat_ext) {
-    batch->ext_base=(uint32_t)at;
-    for (unsigned j=0;j<w->count;j++) {
-      const Object *o=w->objects+j;
-      const BsMatExt *ext=o->m.finish.w==0.f ? o->ext : NULL;
-      float tri=(ext && (ext->weather_flags&BS_WEATHER_TRIPLANAR)) ? ext->triplanar_scale : 0.f;
-      float aa=ext ? ext->specular_aa : 0.f;
-      memcpy(words+n++,&tri,sizeof tri);
-      memcpy(words+n++,&aa,sizeof aa);
+  if (p->me_words) {
+    const char *me_err=pt_mat_ext_pack(w,s,p->me_words);
+    if (me_err) return me_err;
+  }
+  if (p->fog_air_ext) {
+    // Store (fog3, fog4.xy, air0, air1.xy) immediately before batch->ext_base
+    // so Batch stays 512 B and texture/medium offsets at ext_base are unchanged.
+    const float fa[FogAirExtWords]={w->fog3.x,w->fog3.y,w->fog3.z,w->fog3.w,w->fog4.x,w->fog4.y,
+                                    w->air0.x,w->air0.y,w->air0.z,w->air0.w,w->air1.x,w->air1.y};
+    memcpy(s->words+s->nw,fa,sizeof fa);
+    s->nw+=FogAirExtWords;
+  }
+  if (p->mat_ext || p->me_words || p->medium_words || p->fog_air_ext) {
+    batch->ext_base=(uint32_t)(s->offset+s->nw);
+    pt_ext_basic_pack(w,s,p->mat_ext);
+    if (p->medium_words) {
+      // Anchor Vol3D payloads at the 16-byte-aligned tail of b->indices so
+      // TLAS, pose-slack, and light-tree shifts do not move resident volumes.
+      size_t vol_base=(b->indices.capacity/16u)*4u-p->vol_words;
+      s->nw+=pt_medium_pack(g,b,w,s->words+s->nw,s->offset+s->nw,vol_base,
+                           replace,p->paged,prev_bank,w->bank->version);
     }
   }
   batch->light_tree=0;
   if (p->light_tree_words) {
-    batch->light_tree=(uint32_t)(at+n);
-    memcpy(words+n,w->light_tree,p->light_tree_words*4);
-    n+=p->light_tree_words;
+    batch->light_tree=(uint32_t)(s->offset+s->nw);
+    memcpy(s->words+s->nw,w->light_tree,p->light_tree_words*4);
+    s->nw+=p->light_tree_words;
   }
-  return n;
+  return NULL;
 }
 // With ray queries: the vertices of each triangle, for the shading of a hit, and the acceleration structures.
 static const char *corners(Compute *g,TraceBuffers *b,const World *w,const Layout *p,DrawPacket *draws,Batch *batch) {
@@ -318,12 +315,13 @@ static const char *corners(Compute *g,TraceBuffers *b,const World *w,const Layou
     b->index_count=aligned(n);
     b->bank_version=bank->version;
   }
+  Stream s={.offset=b->index_count};
   size_t behind=p->words-b->index_count;
-  uint32_t *words=behind ? calloc(behind,4) : NULL;
-  if (behind && !words) return "cannot pack Scene3D lights";
-  size_t used=tail(words,b->index_count,w,p,batch);
-  if (used) pt_write(g,&b->indices,b->index_count*4,words,aligned(used)*4);
-  free(words);
+  if (behind && !(s.words=calloc(behind,4))) return "cannot pack Scene3D lights";
+  const char *err=tail(g,b,&s,w,p,batch,false,b->bank_version);
+  if (!err && s.nw) pt_write(g,&b->indices,s.offset*4,s.words,aligned(s.nw)*4);
+  free(s.words);
+  if (err) return err;
   for (unsigned j=0;j<w->count;j++) draws[j].mesh=b->roots[w->objects[j].mesh];
   return pt_rays_build(g,b,w);
 }
@@ -340,6 +338,7 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   // indices and mesh ranges) with new pose, or full replacement. The
   // prefix stamp is the version at its last change. The device may have
   // missed host versions due to validation failures or CPU exposures.
+  uint64_t prev_bank=b->bank_version;
   bool replace=b->bank_version<bank->prefix || p->paged!=(b->nodes.view!=NULL) ||
                nodes>b->nodes.capacity || words>b->indices.capacity || vertices>b->vertices.capacity;
   size_t first=replace ? 0 : b->bank_version==bank->version ? meshes : meshes-1;
@@ -366,7 +365,7 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     s.base=b->roots[first];
     s.offset=b->pose_word;
   }
-  size_t need_nodes=p->nodes-s.base,need_words=p->words-s.offset;
+  size_t need_nodes=p->nodes-s.base,need_words=(p->words-p->vol_words)-s.offset;
   s.nodes=need_nodes ? malloc(need_nodes*sizeof(Node)) : NULL;
   s.words=need_words ? calloc(need_words,4) : NULL;
   if ((need_nodes && !s.nodes) || (need_words && !s.words)) {
@@ -415,10 +414,15 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   } else {
     batch->top=UINT32_MAX;
   }
-  s.nw+=tail(s.words+s.nw,s.offset+s.nw,w,p,batch);
+  if (p->sphere_words) pt_spheres_pack(w,&s,draws);
+  const char *tail_err=tail(g,b,&s,w,p,batch,replace,prev_bank);
+  if (tail_err) { free(s.nodes); free(s.words); return tail_err; }
+  size_t write_words=aligned(s.nw);
+  if (!p->medium_words)
+    pt_vol_note_prefix(b,replace,p->paged,prev_bank,bank->version,s.offset+write_words);
   if (s.nn) pt_write(g,&b->nodes,s.base*sizeof(Node),s.nodes,s.nn*sizeof(Node));
   free(s.nodes);
-  if (s.nw) pt_write(g,&b->indices,s.offset*4,s.words,aligned(s.nw)*4);
+  if (s.nw) pt_write(g,&b->indices,s.offset*4,s.words,write_words*4);
   free(s.words);
   b->bank_version=bank->version;
   return NULL;
@@ -599,13 +603,14 @@ static const char *atlas(Compute *g,TraceBuffers *b,const World *w,const Layout 
       unsigned levels=p ? p->levels : 1u;
       for (unsigned k=0;k<levels;k++) {
         const V *in=p ? p->pixels[k] : sky->pixels;
+        const float *al=p ? p->alpha[k] : NULL;
         size_t count=(size_t)x*y,i=0;
         while (i<count) {
           size_t n=st.window-st.filled;
           if (n>count-i) n=count-i;
           if (p) {
             for (size_t q=0;q<n;q++)
-              st.buf[st.filled+q]=(V4){in[i+q].x,in[i+q].y,in[i+q].z,0};
+              st.buf[st.filled+q]=(V4){in[i+q].x,in[i+q].y,in[i+q].z,al ? al[i+q] : 1.f};
           } else {
             for (size_t q=0;q<n;q++)
               st.buf[st.filled+q]=(V4){in[i+q].x,in[i+q].y,in[i+q].z,sky->cdf[i+q]};
@@ -660,22 +665,24 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
   batch->sky=plan->sky; batch->env_p=w->env_p;
   batch->sw=w->dome ? w->dome->width : 1;
   batch->sh=w->dome ? w->dome->height : 1;
-  size_t bytes=w->count*sizeof(DrawPacket);
+  size_t total_draws=(size_t)w->count+w->sphere_clouds,bytes=total_draws*sizeof(DrawPacket);
   DrawPacket *packet=malloc(bytes);
   if (!packet) return "cannot stage Scene3D draw packets";
   err=hierarchy(gpu,b,w,plan,packet,batch);
   if (err) { free(packet); return err; }
-  for (unsigned j=0;j<w->count;j++) {
+  for (size_t j=0;j<total_draws;j++) {
     const Object *o=w->objects+j;
     DrawPacket *p=packet+j;
+    bool is_sp=j>=w->count;
     p->m=o->m;
     p->nx.xyz=o->dual.x; p->nx.w=o->area;
     p->ny.xyz=o->dual.y; p->ny.w=o->pmf;
     p->nz.xyz=o->dual.z; p->nz.w=o->cdf;
-    p->mask=o->mask;
-    uint32_t count=o->canopy ? o->canopy->span.count : w->bank->meshes[o->mesh].span.count;
-    p->span=count;
-    p->light=j<w->light_count || j>=w->count-w->mists ? w->lights[j] : 0;
+    uint32_t prio=(o->ext && o->m.finish.w==0.f) ? (o->ext->dielectric_priority&0xffu) : 0u;
+    uint32_t matte=(o->ext && o->m.finish.w==0.f) ? (o->ext->matte_group&3u) : 0u;
+    p->mask=(o->mask&0xffu)|(matte<<16u)|(prio<<24u);
+    p->span=is_sp ? 0u : (o->canopy ? o->canopy->span.count : w->bank->meshes[o->mesh].span.count);
+    p->light=(!is_sp && (j<w->light_count || j>=w->count-w->mists)) ? w->lights[j] : 0;
   }
   bool ok=bs_upload(gpu,&b->objects,packet,bytes);
   free(packet);

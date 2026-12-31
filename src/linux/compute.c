@@ -340,11 +340,11 @@ bool bs_pop(Compute *gpu) {
   bool uncap=take_uncaptured(gpu);
   return ok && !lost && !uncap;
 }
-static WGPUComputePipeline pipeline(Compute *gpu,const WGPUShaderModuleDescriptor *md,const char *entry,bool trusted) {
+static WGPUComputePipeline pipeline(Compute *gpu,const WGPUShaderModuleDescriptor *md,const char *entry,bool own) {
   if (!gpu || !gpu->device || is_lost(gpu)) return NULL;
   bs_push(gpu);
-  WGPUShaderRuntimeChecks none={0};
-  WGPUShaderModule m=trusted ? wgpuDeviceCreateShaderModuleTrusted(gpu->device,md,none) : wgpuDeviceCreateShaderModule(gpu->device,md);
+  WGPUShaderRuntimeChecks checks=WGPUShaderRuntimeChecks_BoundsChecks|WGPUShaderRuntimeChecks_ForceLoopBounding;
+  WGPUShaderModule m=own ? wgpuDeviceCreateShaderModuleTrusted(gpu->device,md,checks) : wgpuDeviceCreateShaderModule(gpu->device,md);
   if (!bs_pop(gpu) || !m) { if (m) wgpuShaderModuleRelease(m); return NULL; }
   WGPUComputePipelineDescriptor pd=WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
   pd.compute.module=m;
@@ -355,17 +355,18 @@ static WGPUComputePipeline pipeline(Compute *gpu,const WGPUShaderModuleDescripto
   if (!bs_pop(gpu)) { if (pipe) wgpuComputePipelineRelease(pipe); return NULL; }
   return pipe;
 }
-// The stamps that a film brings keep the bounds checks of wgpu.
+// The stamps that a film brings keep every check of wgpu.
 WGPUComputePipeline bs_pipeline(Compute *gpu,const WGPUShaderModuleDescriptor *md,const char *entry) {
   return pipeline(gpu,md,entry,false);
 }
-// The shaders of the engine itself know the size of their tables. BLOODSHOT_CHECKS=1 checks them too.
+// The shaders of the engine go without one check only: that each step of a ray query follows the last one.
+// They do it well in rays.wgsl.inc, and checking it makes them four times slower.
 WGPUComputePipeline bs_wgsl(Compute *gpu,const char *source,const char *entry) {
   WGPUShaderSourceWGSL wgsl=WGPU_SHADER_SOURCE_WGSL_INIT;
   wgsl.code=(WGPUStringView){source,strlen(source)};
   WGPUShaderModuleDescriptor md=WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
   md.nextInChain=&wgsl.chain;
-  return pipeline(gpu,&md,entry,!getenv("BLOODSHOT_CHECKS"));
+  return pipeline(gpu,&md,entry,true);
 }
 void bs_release(Storage *b) {
   if (b->handle) wgpuBufferRelease(b->handle);

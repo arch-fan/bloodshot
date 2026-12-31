@@ -8,6 +8,7 @@
 #include "tile_policy.h"
 #include "denoise.h"
 #include "shafts.h"
+#include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #ifdef _WIN32
@@ -33,19 +34,32 @@ static const char pages[]={
 static const char hearth[]={
 #embed "plume.wgsl.inc"
 ,0};
-static const char film[]={
-#embed "film.wgsl.inc"
+static const char medium_wgsl[]={
+#embed "medium.wgsl.inc"
 ,0};
-static const char hit[]={
-#embed "hit.wgsl.inc"
+static const char medium_stub[]={
+#embed "medium_stub.wgsl.inc"
 ,0};
-static const char rope[]={
-#embed "rope.wgsl.inc"
+static const char spheres_wgsl[]={
+#embed "spheres.wgsl.inc"
+,0};
+static const char spheres_stub[]={
+#embed "spheres_stub.wgsl.inc"
+,0};
+static const char mat_ext_wgsl[]={
+#embed "mat_ext.wgsl.inc"
+,0};
+static const char mat_ext_stub[]={
+#embed "mat_ext_stub.wgsl.inc"
 ,0};
 static const char rays[]={
 #embed "rays.wgsl.inc"
 ,0};
 static const char kernels[]={
+#embed "film.wgsl.inc"
+,
+#embed "hit.wgsl.inc"
+,
 #embed "detail.wgsl.inc"
 ,
 #embed "texture.wgsl.inc"
@@ -79,106 +93,11 @@ static const char kernels[]={
 #embed "probes.wgsl.inc"
 ,
 #embed "path.wgsl.inc"
+,
+#embed "trace.wgsl.inc"
 ,0};
 
-enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
-       PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768,
-       TriOn=65536, SpecAaOn=131072, Paged=262144, FireOn=524288, MediaOn=1048576,
-       RaysOn=2097152, StepsOn=4194304, GuidesOn=8388608, PowerOn=16777216, Cache=12 };
-typedef struct {
-  uint64_t used;
-  unsigned key;
-  WGPUComputePipeline path,seed,bake;
-} Kernels;
-typedef struct {
-  WGPUDevice device;
-  uint64_t stamp;
-  Kernels cache[Cache];
-  Storage tables;
-  PtDenoise denoise;
-  PtShafts shafts;
-} SharedCache;
-static pthread_once_t cache_once=PTHREAD_ONCE_INIT;
-static pthread_key_t cache_key;
-static bool cache_key_ok;
-static void cache_clear(SharedCache *sc) {
-  for (unsigned i=0;i<Cache;i++) {
-    if (sc->cache[i].path) wgpuComputePipelineRelease(sc->cache[i].path);
-    if (sc->cache[i].seed) wgpuComputePipelineRelease(sc->cache[i].seed);
-    if (sc->cache[i].bake) wgpuComputePipelineRelease(sc->cache[i].bake);
-    sc->cache[i]=(Kernels){0};
-  }
-  bs_release(&sc->tables);
-  pt_denoise_clear(&sc->denoise);
-  pt_shafts_clear(&sc->shafts);
-  sc->device=NULL;
-  sc->stamp=0;
-}
-static void cache_drop(void *ptr) {
-  SharedCache *sc=ptr;
-  if (!sc) return;
-  cache_clear(sc);
-  free(sc);
-}
-static void cache_init_key(void) { cache_key_ok=pthread_key_create(&cache_key,cache_drop)==0; }
-// Mirrors bs_compute()'s per-thread device lifetime while releasing cached
-// pipelines and LUT storage on thread exit or when the device handle changes.
-static SharedCache *cache_get(WGPUDevice device) {
-  pthread_once(&cache_once,cache_init_key);
-  if (!cache_key_ok) return NULL;
-  SharedCache *sc=pthread_getspecific(cache_key);
-  if (!sc) {
-    sc=calloc(1,sizeof *sc);
-    if (!sc) return NULL;
-    if (pthread_setspecific(cache_key,sc)!=0) { free(sc); return NULL; }
-  }
-  if (sc->device!=device) { cache_clear(sc); sc->device=device; }
-  return sc;
-}
-#ifndef _WIN32
-typedef struct BufNode {
-  Scene *scene;
-  TraceBuffers *buf;
-  struct BufNode *next;
-} BufNode;
-static _Thread_local BufNode *tls_bufs;
-static void table_clear(Table *t) {
-  bs_release(&t->buffer);
-  if (t->view) wgpuTextureViewRelease(t->view);
-  if (t->texture) wgpuTextureRelease(t->texture);
-  *t=(Table){0};
-}
-static void trace_buffers_clear(TraceBuffers *b) {
-  if (!b) return;
-  if (b->volume.sampler) wgpuSamplerRelease(b->volume.sampler);
-  if (b->volume.view) wgpuTextureViewRelease(b->volume.view);
-  if (b->volume.texture) wgpuTextureRelease(b->volume.texture);
-  bs_release(&b->batch); bs_release(&b->objects);
-  bs_release(&b->result); bs_release(&b->read); bs_release(&b->aux);
-  table_clear(&b->nodes); table_clear(&b->indices);
-  table_clear(&b->vertices); table_clear(&b->atlas);
-  free(b->roots);
-  *b=(TraceBuffers){0};
-}
-static void dispatch_release_tls(void) {
-  while (tls_bufs) {
-    BufNode *n=tls_bufs;
-    tls_bufs=n->next;
-    trace_buffers_clear(n->buf);
-    if (n->scene && n->scene->device==n->buf) n->scene->device=NULL;
-    free(n->buf);
-    free(n);
-  }
-  if (cache_key_ok) {
-    SharedCache *sc=pthread_getspecific(cache_key);
-    if (sc) {
-      pthread_setspecific(cache_key,NULL);
-      cache_drop(sc);
-    }
-  }
-}
-#endif
-
+#include "dispatch_cache.h"
 // Monotonic wall clock used solely to size the next GPU submission under the
 // OS watchdog. Never feeds sample indices, RNG, or pixel values.
 static double now_ms(void) {
@@ -192,132 +111,6 @@ static double now_ms(void) {
   if (clock_gettime(CLOCK_MONOTONIC,&ts)!=0) return NAN;
   return (double)ts.tv_sec*1000.0+(double)ts.tv_nsec*1e-6;
 #endif
-}
-static unsigned capability(const Exposure *e) {
-  const World *w=e->world;
-  const float *c=w->c;
-  unsigned key=0;
-  if (c[BS_CAM_DI_CANDIDATES]) key|=DiOn;
-  if (c[BS_CAM_PROBE_ITERS]) key|=GridOn;
-  if (w->mists || w->contact_range || w->fog0.x>0.f) key|=LocalOn;
-  if (c[BS_CAM_AIR_SIGMA_S] || c[BS_CAM_AIR_SIGMA_A]) key|=AirOn;
-  for (unsigned j=0;j<w->count;j++) {
-    const Object *o=&w->objects[j];
-    const Material *m=&o->m;
-    const BsMatExt *me=o->ext;
-    bool painted=((o->canopy ? o->canopy : &w->bank->meshes[o->mesh])->span.count&PaintBit)!=0u;
-    if (painted) key|=PaintOn;
-    if (m->finish.w==BS_DRAW_FOG) continue;
-    if (m->finish.w==BS_DRAW_PLUME) { key|=FireOn; continue; }
-    if (m->finish.w==BS_DRAW_STAR) key|=StarOn;
-    if (m->finish.w==BS_DRAW_OPTICAL_SHELL) key|=PaneOn;
-    if (m->finish.w==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)) key|=PaneOn;
-    if (m->finish.w==BS_DRAW_PANE) {
-      key|=PaneOn;
-      if (m->maps.z) key|=MapsOn;
-      continue;
-    }
-    if ((m->finish.w==BS_DRAW_SPOT || m->finish.w==BS_DRAW_POINT_LIGHT) && m->lamp.y) key|=MapsOn;
-    if (m->finish.w==BS_DRAW_SOFTBOX && m->pbr.y) key|=MapsOn;
-    if (m->finish.w>0) continue;
-    if (m->finish.y || m->detail.w || m->x.w || m->z.w || (!m->finish.w && m->lamp.x)) key|=DetailOn;
-    if (!m->finish.w && m->finish.x) key|=GlossOn|CoatOn;
-    if (m->close_z.w>0 || peak(m->media.xyz)>0) key|=SkinOn;
-    if (!m->finish.w && m->cone.w==6) key|=FiberOn;
-    if (!m->finish.w && m->fuzz.w>0) key|=FuzzOn;
-    if (!m->finish.w && m->aux_maps.z>0 && m->aux_maps.w>0) key|=PomOn;
-    if (!m->finish.w && ((m->film.w!=1.f && m->surface.z>0.f) || m->emit.w ||
-                         m->pbr.x!=0.f || m->pbr.z!=0.f || painted || (me && me->present_bits))) key|=GlossOn;
-    if (!m->finish.w && me) {
-      if ((me->weather_flags&BS_WEATHER_TRIPLANAR) && me->triplanar_scale>0.f) key|=TriOn;
-      if (me->specular_aa>0.f) key|=SpecAaOn;
-    }
-    if (m->medium.w>1) key|=GlassOn;
-    if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
-        m->y.w || m->scatter.w ||
-        (m->finish.w==BS_DRAW_INSTANCE && (m->aux_maps.x || m->aux_maps.y || m->aux_maps.z)) ||
-        (m->finish.w==BS_DRAW_REGOLITH && m->lamp.y)) key|=MapsOn;
-  }
-  if (!(key&MapsOn)) key&=~(TriOn|SpecAaOn);
-  if (e->control&Generic) key|=Paged-1;
-  if (e->media) key|=MediaOn;
-  if (e->guides) key|=GuidesOn;
-  return key;
-}
-// A bounded LRU of entry points. A generic spatial PSO may include grid
-// and DI code but must never issue or compile these passes on an empty grid.
-static const char *const wgsl_flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
-    "Skin","Fiber","Fuzz","Pom","Triplanar","SpecAa"};
-// The first lines of a shader of the scene: what `key` turns on. Ray queries have to be asked for before anything else.
-static int opening(char *source,size_t room,unsigned key) {
-  int n=snprintf(source,room,"%sconst steps=%d.;const hasGuides=%s;const localPick=%s;\n",key&RaysOn ? "enable wgpu_ray_query;\n" : "",
-                 key&StepsOn ? ShutterSteps : 0,key&GuidesOn ? "true" : "false",key&PowerOn ? "false" : "true");
-  for (unsigned i=0;i<sizeof wgsl_flags/sizeof wgsl_flags[0];i++) {
-    int written=snprintf(source+n,room-(size_t)n,"const has%s=%s;\n",wgsl_flags[i],key&(1u<<i) ? "true" : "false");
-    if (written<0 || (size_t)(n+written)>=room) return -1;
-    n+=written;
-  }
-  return n;
-}
-static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool bake) {
-  Kernels *p=sc->cache;
-  for (unsigned i=0;i<Cache;i++) {
-    Kernels *k=sc->cache+i;
-    if (k->key==key && k->used) { p=k; break; }
-    if (k->used<p->used) p=k;
-  }
-  if (p->key!=key) {
-    if (p->path) wgpuComputePipelineRelease(p->path);
-    if (p->seed) wgpuComputePipelineRelease(p->seed);
-    if (p->bake) wgpuComputePipelineRelease(p->bake);
-    *p=(Kernels){.key=key};
-  }
-  p->used=++sc->stamp;
-  if (!p->path || (seed && !p->seed) || (bake && !p->bake)) {
-    const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
-    const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
-    const char *header=key&Paged ? pages : tables;
-    size_t tlen=strlen(thermal),mlen=strlen(media_hdr),hlen=strlen(header);
-    const char *parts[]={film,hit,key&RaysOn ? rays : rope,kernels};
-    size_t bodies=0;
-    for (unsigned i=0;i<4;i++) bodies+=strlen(parts[i]);
-    double at0=now_ms();
-    char *source=malloc(512+tlen+mlen+hlen+bodies+1);
-    if (!source) return NULL;
-    int n=opening(source,512,key);
-    if (n<0) { free(source); return NULL; }
-    size_t pos=(size_t)n;
-    memcpy(source+pos,thermal,tlen);
-    pos+=tlen;
-    memcpy(source+pos,media_hdr,mlen);
-    pos+=mlen;
-    memcpy(source+pos,header,hlen);
-    pos+=hlen;
-    for (unsigned i=0;i<4;i++) {
-      size_t len=strlen(parts[i]);
-      memcpy(source+pos,parts[i],len);
-      pos+=len;
-    }
-    source[pos]=0;
-    bool ok=(p->path || (p->path=bs_wgsl(g,source,"trace"))!=NULL) &&
-            (!seed || p->seed || (p->seed=bs_wgsl(g,source,"seed"))!=NULL) &&
-            (!bake || p->bake || (p->bake=bs_wgsl(g,source,"bake"))!=NULL);
-    free(source);
-    if (getenv("BLOODSHOT_GPU_INFO")) fprintf(stderr,"trace: shader %u in %.0f ms\n",key,now_ms()-at0);
-    if (!ok) return NULL;
-  }
-  if (!sc->tables.size) {
-    size_t bytes;
-    const void *lut=pt_energy(&bytes);
-    unsigned char *tables=malloc(sizeof pt_sobol+bytes);
-    if (!tables) return NULL;
-    memcpy(tables,pt_sobol,sizeof pt_sobol);
-    memcpy(tables+sizeof pt_sobol,lut,bytes);
-    bool ok=bs_upload(g,&sc->tables,tables,sizeof pt_sobol+bytes);
-    free(tables);
-    if (!ok) return NULL;
-  }
-  return p;
 }
 // Submit and drain between sample batches so a high-spp tile never holds a
 // single command buffer past the OS GPU watchdog (Windows TDR / Linux DRM).
@@ -349,18 +142,34 @@ static const char *report_incomplete_tile(Compute *g,unsigned tile_y,unsigned wi
   pt_format_incomplete_tile(tile_err,sizeof tile_err,tile_y,width,local_idx,samples,count);
   return tile_err;
 }
-static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
+// Inspect only validated strips already on the host. Walk lobes together so
+// the first reported pixel is in frame order even for split exposures.
+static bool report_nonfinite_strip(const Pixel *out,size_t size,unsigned width,unsigned y,bool split) {
+  for (size_t j=0;j<size;j++) {
+    for (unsigned plane=0;plane<(split ? 2u : 1u);plane++) {
+      V4 v=out[plane*size+j].total;
+      if (finite3(v.xyz) && isfinite(v.w)) continue;
+      fprintf(stderr,"trace: non-finite wgpu raw %s x=%zu y=%zu r=%g g=%g b=%g w=%g samples=%u\n",
+              plane ? "glossy" : (split ? "diffuse" : "total"),j%width,y+j/width,
+              v.x,v.y,v.z,v.w,out[j].samples);
+      return true;
+    }
+  }
+  return false;
+}
+static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,
                          const Layout *layout,bool reveal_active) {
   const float *c=e->world->c;
   unsigned passes=(unsigned)c[BS_CAM_PROBE_ITERS];
   SharedCache *sc=cache_get(g->device);
   Kernels *psos=sc ? compile(g,sc,key,c[BS_CAM_DI_CANDIDATES] && (e->world->light_count || e->world->dome),passes>0) : NULL;
   if (!psos) return "cannot initialize wgpu tracer";
-  Batch packet={.width=e->width,.height=e->height,.mode=e->control,.panes=e->world->panes};
+  // Bit 16 asks trace.wgsl.inc to average primary guides across samples, matching
+  // integrate.c's (e->guide && !e->budget) even at denoise_passes == 0 (PassReveal3D/AOVs).
+  uint32_t mode_bits=e->control|((e->guide && !e->budget) ? 0x10000u : 0u);
+  Batch packet={.width=e->width,.height=e->height,.mode=mode_bits,.panes=e->world->panes};
   bs_push(g);
-  double at_pack=now_ms();
   const char *err=pt_pack(g,b,e->world,layout,&packet);
-  double at_ready=now_ms();
   if (!bs_pop(g)) {
     b->bank_version=b->maps_version=0;
     return "cannot upload wgpu trace tables";
@@ -391,11 +200,16 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   err=pt_volume(g,b,w,&packet,&extra);
   if (err) return err;
   // Keep Pixel at 96 bytes: store the optional glossy lobe plane right after
-  // the diffuse strip, and the optional eye-media AOV plane right after that.
+  // the diffuse strip, and the optional eye-media/matte AOV plane right after
+  // that (matte coverage lives in the unused worst.xyz of the same plane).
   bool split=c[BS_CAM_DENOISE_PASSES]!=0;
   bool media=e->media!=NULL;
+  bool matte=e->matte!=NULL;
+  bool groups=e->groups!=NULL;
+  bool aov_plane=media || matte;
   size_t media_plane=split ? 2 : 1;
-  size_t planes=media_plane+(media ? 1 : 0);
+  size_t group_plane=media_plane+(aov_plane ? 1 : 0);
+  size_t planes=group_plane+(groups ? 2 : 0);
   WGPULimits limits=WGPU_LIMITS_INIT;
   bool have_limits=wgpuDeviceGetLimits(g->device,&limits)==WGPUStatus_Success;
   uint32_t ubo_align=have_limits ? limits.minUniformBufferOffsetAlignment : 0u;
@@ -409,7 +223,9 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   bool has_aov=aov_dir && aov_dir[0]!='\0';
   // Keep raw strip readback only when AOVs, PassReveal3D, media, or CPU
   // filtering actually consume host-side guides or pre-denoise lobes.
-  bool need_host_raw=!gpu_denoise || has_aov || reveal_active || media;
+  bool need_host_raw=!gpu_denoise || has_aov || reveal_active || aov_plane || groups;
+  bool info=getenv("BLOODSHOT_GPU_INFO")!=NULL;
+  bool inspect_raw=info && need_host_raw;
   bool defer_out=gpu_denoise && has_aov;
   size_t n=(size_t)max_rows*e->width*planes*sizeof(Pixel);
   size_t frame_bytes=(size_t)e->width*e->height*sizeof(V4);
@@ -423,9 +239,17 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
   }
   PtShaftsPipe *shaft_pipe=NULL;
   if (gpu_shafts) {
-    unsigned skey=(key&(MapsOn|GlassOn|PaneOn|LocalOn|Paged|RaysOn|StepsOn))|AirOn;
-    err=pt_shafts_prepare(g,&sc->shafts,e,shafts_in_place,skey,opening,layout->paged ? pages : tables,
-                          (const char *const[]){film,hit,layout->rays ? rays : rope,kernels},4,&shaft_pipe);
+    bool s_fa=(key&FogAirExtOn)!=0ull,s_sp=(key&SpheresOn)!=0ull;
+    bool s_me=(key&MatExtOn)!=0ull && pt_has_sheer_cover(w);
+    uint64_t skey=(key&(MapsOn|GlassOn|PaneOn|LocalOn|AlphaOn|DispersionOn|PrioOn|Paged|FogAirExtOn|SpheresOn|RaysOn|StepsOn))|
+                  ((key&AlphaOn) ? (key&PaintOn) : 0ull)|(s_me ? MatExtOn : 0ull)|AirOn;
+    err=pt_shafts_prepare(g,&sc->shafts,e,shafts_in_place,skey,s_fa,opening,walk(key),wgsl_flags,
+                          sizeof wgsl_flags/sizeof wgsl_flags[0],
+                          layout->paged ? pages : tables,kernels,sizeof kernels-1u,
+                          s_sp ? spheres_wgsl : spheres_stub,
+                          (s_sp ? sizeof spheres_wgsl : sizeof spheres_stub)-1u,
+                          s_me ? mat_ext_wgsl : mat_ext_stub,
+                          (s_me ? sizeof mat_ext_wgsl : sizeof mat_ext_stub)-1u,&shaft_pipe);
     if (err) return err;
   }
   size_t batch_stride=pt_batch_stride(sizeof(Batch),ubo_align);
@@ -574,9 +398,17 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
         if (e->glossy) { e->output[offset+j]=p->total; e->glossy[offset+j]=out[size+j].total; }
         else e->output[offset+j]=p->total+out[size+j].total;
       } else e->output[offset+j]=p->total;
-      if (media) {
+      if (aov_plane) {
         const Pixel *mp=out+media_plane*size+j;
-        e->media[offset+j]=(PtMedia){mp->total.xyz,mp->normal_z.xyz,mp->tint_rough.xyz};
+        if (media) e->media[offset+j]=(PtMedia){mp->total.xyz,mp->normal_z.xyz,mp->tint_rough.xyz};
+        if (matte) e->matte[offset+j]=mp->worst.xyz;
+      }
+      if (groups) {
+        const Pixel *g0=out+group_plane*size+j,*g1=out+(group_plane+1u)*size+j;
+        e->groups[offset+j]=(PtLightGroups){{
+          g0->total.xyz,g0->normal_z.xyz,g0->tint_rough.xyz,g0->worst.xyz,
+          g1->total.xyz,g1->normal_z.xyz,g1->tint_rough.xyz,g1->worst.xyz,
+        }};
       }
       if (e->budget) {
         Guide *guide=e->guide+offset+j;
@@ -585,6 +417,7 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
                    .local=rgb(0),.z=p->normal_z.w,.rough=p->tint_rough.w,.id=p->id,.second=p->second};
     }
     if (err) break;
+    if (inspect_raw && report_nonfinite_strip(out,size,e->width,y,split)) inspect_raw=false;
     if (!seen_min_rows || packet.rows<seen_min_rows) seen_min_rows=packet.rows;
     if (packet.rows>seen_max_rows) seen_max_rows=packet.rows;
     strips++;
@@ -624,8 +457,9 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
     }
   }
   if (!err && split && e->glossy && !e->denoised) e->has_glossy=true;
-  if (!err && getenv("BLOODSHOT_GPU_INFO")) {
-    fprintf(stderr,"trace: pack %.1f ms, batches %.1f ms\n",at_ready-at_pack,now_ms()-at_ready);
+  if (!err && matte) e->has_matte=true;
+  if (!err && groups) e->has_groups=true;
+  if (!err && info) {
     size_t table=b->nodes.capacity+b->indices.capacity+b->vertices.capacity+b->atlas.capacity;
     size_t allocated=sc->tables.size+b->batch.size+b->objects.size+b->result.size+b->read.size+b->aux.size+
                      pt_denoise_bytes(&sc->denoise)+pt_shafts_bytes(&sc->shafts);
@@ -634,12 +468,13 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,
     const char *dn_mode=gpu_denoise ? "gpu" : (split ? "cpu" : "off");
     const char *sh_mode=gpu_shafts ? "gpu" : (shaft_lamps ? "cpu" : "off");
     fprintf(stderr,"trace: wgpu %ux%u, %u spp, %u strips, %u batches (rows %u..%u, spp %u..%u, peak %.1f ms), "
-            "variant=%u, DI=%u grids=%u, denoise=%s, readback=%zu B, shafts=%s, buffers=%zu B, pages=%zu B, volume=%zu B, "
-            "geometry write=%zu B, atlas write=%zu B\n",
+            "variant=%" PRIu64 ", DI=%u grids=%u, denoise=%s, readback=%zu B, shafts=%s, buffers=%zu B, pages=%zu B, volume=%zu B, "
+            "geometry write=%zu B, atlas write=%zu B, rays=%s\n",
             e->width,e->height,count,strips,batches,seen_min_rows,seen_max_rows,seen_min_spp,seen_max_spp,peak_ms,
-            key,packet.di_fields,passes,dn_mode,readback_bytes,sh_mode,allocated+(layout->paged ? 0 : table),
+            key&(RaysOn-1),packet.di_fields,passes,dn_mode,readback_bytes,sh_mode,allocated+(layout->paged ? 0 : table),
             layout->paged ? table : 0,volume,
-            b->vertices.written+b->nodes.written+b->indices.written,b->atlas.written);
+            b->vertices.written+b->nodes.written+b->indices.written,b->atlas.written,
+            key&StepsOn ? "queries in steps" : key&RaysOn ? "queries" : "software");
   }
   free(out); free(batch);
   return err;
@@ -698,7 +533,7 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
 #ifndef _WIN32
   bs_compute_on_release(dispatch_release_tls);
 #endif
-  unsigned key=capability(e);
+  uint64_t key=capability(e);
   if (layout.rays) key|=pt_rays_move(e->world) ? RaysOn|StepsOn : RaysOn;
   const char *pick=getenv("BLOODSHOT_LIGHT_PICK");
   if (pick && !strcmp(pick,"power")) key|=PowerOn;
